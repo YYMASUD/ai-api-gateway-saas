@@ -10,11 +10,13 @@ tooling, or the API co-install) before deployment secrets exist.
 from collections.abc import Callable
 from typing import Any
 
+from arq import cron
 from arq.connections import RedisSettings
 
 from worker_app.config import WorkerSettings as EnvWorkerSettings
 from worker_app.jobs import (
     expire_reservations,
+    low_credit_alerts,
     process_webhook,
     reconciliation,
     send_email,
@@ -90,5 +92,24 @@ class WorkerSettings(metaclass=_LazySettingsMeta):
         reconciliation,
         expire_reservations,
         send_email,
+        low_credit_alerts,
     ]
     on_startup = _on_startup
+    # Cron schedule (approved Phase 6 cadence). process_webhook stays
+    # event-driven and is intentionally not listed here.
+    cron_jobs = [
+        cron(expire_reservations, minute=None, second=0, unique=True, run_at_startup=False),
+        cron(usage_rollup, minute=0, second=5, unique=True, run_at_startup=False),
+        cron(low_credit_alerts, minute=5, second=0, unique=True, run_at_startup=False),
+        cron(
+            reconciliation,
+            # Approved Phase 6 schedule: daily at 02:00 UTC. The env var is
+            # reserved for a future runtime override and is not read here
+            # (cron() evaluates at import time, before env may be present).
+            hour=2,
+            minute=0,
+            second=0,
+            unique=True,
+            run_at_startup=False,
+        ),
+    ]

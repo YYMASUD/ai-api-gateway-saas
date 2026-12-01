@@ -9,7 +9,7 @@ This document describes the FastAPI gateway's HTTP surface.
 - **Phase 3** implements owner-only credit reads (`/dashboard/credits*`) and the internal credit ledger/reservation service (reserve, settle, refund, release_expired, grant_purchase); dashboard reads are protected by HS256 JWTs.
 - **Phase 4** implements the OpenAI-compatible `/v1/*` surface (GET `/v1/models`, POST `/v1/chat/completions` with streaming and non-streaming), API-key scope enforcement, request size caps, Redis-backed rate limiting, and the reserve/settle/refund lifecycle wired through LiteLLM.
 - **Phase 5** implements Stripe Checkout top-ups (`POST /billing/checkout`) and the Stripe webhook receiver (`POST /webhooks/stripe`); the **worker** grants credits idempotently after the API verifies the signature, records the event, and enqueues `process_webhook`. FastAPI never grants credits inline.
-- **Later phases** add usage dashboards, admin tooling, and receipt email (deferred from Phase 5). Anything not in the "Implemented endpoints" sections below is *planned* and not registered yet.
+- **Phase 6 worker jobs** provide hourly usage rollups, reservation expiry, read-only reconciliation, low-credit alerts, and optional Resend email. These are background jobs, not public API endpoints. Usage dashboards and admin tooling remain later phases.
 
 ## Base URLs
 
@@ -580,7 +580,7 @@ Local dev seeds **one placeholder pricing row** `gateway-default` at **0 microcr
 
 ## Implemented endpoints (Phase 5)
 
-Phase 5 adds Stripe Checkout credit top-ups and the Stripe webhook receiver. **FastAPI never grants credits inline.** It verifies the webhook signature against the raw body, records the event idempotently, and enqueues `process_webhook`; the worker grants the credits idempotently, marks the payment `completed`, and sets `webhook_events.processed_at`. Receipt email is **deferred to Phase 6**.
+Phase 5 adds Stripe Checkout credit top-ups and the Stripe webhook receiver. **FastAPI never grants credits inline.** It verifies the webhook signature against the raw body, records the event idempotently, and enqueues `process_webhook`; the worker grants credits idempotently, marks the payment `completed`, and sets `webhook_events.processed_at`. Phase 6 can send an optional receipt email through Resend when `RESEND_API_KEY` and `EMAIL_FROM` are configured; email failure does not affect the credit grant.
 
 ### Credit packs and integer math
 
@@ -701,6 +701,18 @@ Payloads and customer data are never written to logs — only the opaque event I
 4. Leaves unpaid / non-USD / non-catalog events unprocessed and retryable with a short `webhook_events.error`; a replayed unprocessed event can therefore be re-enqueued safely.
 
 **Replay guarantee:** delivering the same paid webhook **five times** results in **one** credit grant. While the event is unprocessed, deliveries may each re-enqueue a recovery job (safe); once `processed_at` is set, deliveries return `already_processed` without a new job. The ledger idempotency key `stripe:<session_id>` makes any duplicate worker run a no-op. Never delete `webhook_events` rows or ledger idempotency keys to "force" a retry — see [docs/RUNBOOK.md](RUNBOOK.md).
+
+## Background worker jobs (Phase 6)
+
+These are private ARQ jobs, not public HTTP endpoints:
+
+- `expire_reservations`: every minute, releases expired reservations through the shared credit service.
+- `usage_rollup`: hourly at :00:05 UTC, upserts per-user/model counts, token totals, and cost for the previous UTC hour into `usage_rollups`. The table is a reporting cache and is not billing authority.
+- `low_credit_alerts`: hourly at :05 UTC, emails active users below the configured available-credit threshold at most once per 24 hours.
+- `reconciliation`: daily at 02:00 UTC, read-only checks balance/ledger and reservation drift, ungranted completed payments, and daily settled-vs-usage totals; emits structured logs and an optional alert webhook.
+- `send_email`: allow-listed `receipt` and `low_credit` templates only. Recipient addresses are resolved from the database, never supplied by a caller. Resend is disabled unless `RESEND_API_KEY` and `EMAIL_FROM` are both configured.
+
+Webhook processing remains event-driven; it is not included in the cron schedule.
 
 ## Planned endpoints (later phases)
 

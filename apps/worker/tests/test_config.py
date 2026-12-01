@@ -32,6 +32,12 @@ def test_settings_parse_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.job_timeout_seconds == 45
     assert settings.result_ttl_seconds == 90
     assert settings.log_level == "WARNING"
+    assert settings.low_credit_threshold_microcredits == 1_000_000
+    assert settings.reconciliation_batch_size == 500
+    assert settings.reconciliation_hour_utc == 2
+    assert settings.resend_api_key == ""
+    assert settings.email_from == ""
+    assert settings.alert_webhook_url == ""
 
 
 def test_non_secret_overrides_are_validated(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2,7 +2,7 @@
 
 Production-grade AI API gateway SaaS with credit billing, API keys, usage metering, and OpenAI-compatible routing.
 
-This repository is in **Phase 5**: the Phase 1 infrastructure/CI foundation, Phase 2 authentication and API keys, Phase 3 credit ledger, Phase 4 OpenAI-compatible `/v1` inference, and Phase 5 Stripe payments are implemented. Phase 5 adds `POST /billing/checkout` (Stripe Checkout top-ups, JWT required) and `POST /webhooks/stripe` (no auth, signature-verified against the raw body). The API verifies, records the event idempotently, and enqueues `process_webhook`; **the worker grants credits** idempotently into the shared ledger — FastAPI never grants inline. The approved ratio is **$1 = 1 credit** (1 cent = 10,000 microcredits). Receipt email is **deferred to Phase 6**. **Local defaults are local-only:** LiteLLM is stateless with an empty `model_list` and one zero-priced `gateway-default` placeholder pricing row, so real inference calls return `502 upstream_error` with a full reservation refund until a provider is approved; blank Stripe variables disable billing (`503` on checkout, `400` on unsigned webhooks). Production deployment is still **not implemented**, and the stack does not deploy anywhere yet.
+This repository is in **Phase 6 implementation**: the Phase 1 infrastructure/CI foundation, Phase 2 authentication and API keys, Phase 3 credit ledger, Phase 4 OpenAI-compatible `/v1` inference, and Phase 5 Stripe payments are implemented. Phase 6 adds scheduled reservation expiry, hourly usage rollups, daily read-only reconciliation, low-credit alerts, and optional Resend email delivery. Phase 5 adds `POST /billing/checkout` and `POST /webhooks/stripe`; the API verifies and records events, while **the worker grants credits** idempotently into the shared ledger. The approved ratio is **$1 = 1 credit** (1 cent = 10,000 microcredits). **Local defaults are local-only:** LiteLLM is stateless with an empty `model_list` and one zero-priced `gateway-default` placeholder pricing row, so real inference calls return `502 upstream_error` with a full reservation refund until a provider is approved; blank Stripe variables disable billing (`503` on checkout, `400` on unsigned webhooks). Production deployment is still **not implemented**, and the stack does not deploy anywhere yet.
 
 ## What is here
 
@@ -207,7 +207,7 @@ Implemented in Phase 5:
 - `POST /webhooks/stripe` is unauthenticated but signature-verified against the **raw body**; returns `200 {"status":"queued"}`, `200 {"status":"already_processed"}` on replay, or `400 invalid_signature`; it grants nothing itself
 - The private worker's `process_webhook` grants credits idempotently (`stripe:<session_id>`), marks the payment `completed`, and sets `webhook_events.processed_at`; five deliveries → one grant
 - Stripe secrets and Price IDs are `api`-only; the worker reads the database and has no Stripe keys. All Stripe variables are blank by default; all tests are mocked
-- Credit math: **$1 = 1 credit**, 1 cent = 10,000 microcredits (see the flagged pack-table discrepancy in `docs/API.md`); receipt email deferred to Phase 6
+- Credit math: **$1 = 1 credit**, 1 cent = 10,000 microcredits (see the flagged pack-table discrepancy in `docs/API.md`); optional Phase 6 receipt email uses Resend when configured
 
 Not yet implemented (later phases):
 
@@ -217,7 +217,7 @@ Not yet implemented (later phases):
 - Durable audit export, on-call alert routing, and SLOs
 - Migration from interim `sessionStorage` JWTs to HttpOnly cookie / BFF-based session handling
 - Password reset and account recovery flows
-- Receipt email (Phase 6) and remaining worker job bodies/scheduling for usage rollups and expiry sweeps (webhook credit grants are implemented)
+- Usage and billing dashboards; production observability and deployment hardening
 
 See [docs/API.md](docs/API.md) for the implemented vs. planned API surface and [docs/SECURITY.md](docs/SECURITY.md) for the auth/key threat model.
 

@@ -10,7 +10,7 @@ This document describes the current security posture and the controls required b
 - **Phase 4** wires the OpenAI-compatible `/v1` inference surface through stateless LiteLLM, adding API-key scope enforcement, request size caps, Redis-backed rate limiting (deliberately fail-open on Redis outage), and the reserve/settle/refund lifecycle end-to-end.
 - **Phase 5** adds Stripe Checkout top-ups and the Stripe webhook receiver: raw-body signature verification, replay/idempotency defence in depth, and worker-executed credit grants where FastAPI never grants inline.
 
-Stripe billing is now **implemented (Phase 5)**; receipt email (Phase 6), usage dashboards, and production monitoring remain later-phase work. The dashboard's interim client-side token handling (see [Interim dashboard token handling](#interim-dashboard-token-handling-sessionstorage)) is **not** production-acceptable and must be migrated.
+Stripe billing and Phase 6 worker controls are implemented; usage dashboards and production monitoring remain later-phase work. The dashboard's interim client-side token handling (see [Interim dashboard token handling](#interim-dashboard-token-handling-sessionstorage)) is **not** production-acceptable and must be migrated.
 
 ## Assets and threat model
 
@@ -42,7 +42,7 @@ Primary threats:
 
 Rules:
 
-1. **No secrets in files committed to git.** Use environment variables at runtime. `.env` is ignored; `.env.example` is blank and committed only as a name template.
+1. **No secrets in files committed to git.** Use environment variables at runtime. `.env` is ignored; `.env.example` contains no secret values (secret fields remain blank); committed non-secret operational defaults are documented.
 2. **Production secrets come from a secrets manager.** The repository and images do not contain credentials. The deployment phase will inject values at runtime.
 3. **Provider keys are LiteLLM-only.** Add the relevant env name to the LiteLLM service/deployment secret set and reference it as `os.environ/<NAME>` in `infra/litellm/config.yaml`. Never put a provider key in `apps/web`, `apps/api`, `apps/worker`, docs, or compose.
 4. **LiteLLM master key is shared only with FastAPI** (and the LiteLLM container) for management/proxy auth. Next.js and the browser never receive it.
@@ -143,7 +143,7 @@ The webhook handler only verifies, records, and enqueues; it does not touch the 
 
 - The webhook `payload` JSONB and the Checkout response may contain customer data; they are stored in PostgreSQL for the worker but are **never logged**. Only the opaque Stripe event ID and event type are logged.
 - **Card data never reaches the gateway.** Payment card entry happens entirely on Stripe-hosted Checkout; the API stores only a session ID, payment-intent ID, amount, and status — never a PAN, CVC, or expiry.
-- **Email addresses are not logged.** Receipt email is deferred to Phase 6; when added it must read the address from Stripe/DB rather than logging it.
+- **Email addresses are not logged.** Phase 6 email resolves recipients server-side from the user record; addresses and rendered content are never included in worker logs.
 - Checkout-creation failures log only the exception **type** and the opaque `payment_id`; Stripe error text (which can echo request details) is not logged.
 
 ### Secret handling for Stripe
@@ -182,7 +182,13 @@ Required production migration:
 - Redis requires a password even on the private network. AOF persistence is enabled. Phase 4 rate-limit state lives in Redis; its unavailability makes rate limiting fail open rather than blocking inference.
 - Postgres is initialized with data checksums.
 
-## Application controls implemented (Phases 1–5)
+## Phase 6 worker controls
+
+- Usage rollups contain only aggregate request/error counts, token totals, and costs. The rollup query does not select prompt, completion, or metadata content.
+- Reconciliation uses read-only `SELECT` queries and alert output is limited to counts and capped opaque user IDs; it never repairs balances or writes ledger/payment records.
+- Email templates are allow-listed and plain text. The worker resolves recipient addresses from active user records, does not trust a job-supplied address, and does not log addresses or rendered content.
+- Resend credentials and alert-webhook URLs are worker-only runtime configuration; blank Resend configuration disables delivery. Webhook delivery is optional.
+- Redis `SET NX EX` keys deduplicate email and low-credit notifications. If Redis is unavailable, the low-credit job skips sending to avoid repeated alerts; provider failures release the email dedupe key for retry.
 
 - Pydantic settings read environment variables only; secret fields reject blank values.
 - Passwords are hashed with Argon2id; login returns generic invalid-credential `401` responses.

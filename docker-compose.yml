@@ -143,10 +143,15 @@ services:
       SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-worker}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-      # No STRIPE_* here: the worker grants credits from the DB, it never calls
-      # Stripe. Email vars are reserved for the Phase 6 receipt email.
-      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-}
-      EMAIL_API_KEY: ${EMAIL_API_KEY:-}
+      # Webhook settlement reads durable DB events and never contacts Stripe.
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-AI API Gateway}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      WORKER_LOW_CREDIT_THRESHOLD_MICROCREDITS: ${WORKER_LOW_CREDIT_THRESHOLD_MICROCREDITS:-1000000}
+      WORKER_LOW_CREDIT_BATCH_SIZE: ${WORKER_LOW_CREDIT_BATCH_SIZE:-500}
+      WORKER_RECONCILIATION_BATCH_SIZE: ${WORKER_RECONCILIATION_BATCH_SIZE:-500}
+      WORKER_RESERVATION_EXPIRY_BATCH_SIZE: ${WORKER_RESERVATION_EXPIRY_BATCH_SIZE:-500}
     depends_on:
       postgres:
         condition: service_healthy

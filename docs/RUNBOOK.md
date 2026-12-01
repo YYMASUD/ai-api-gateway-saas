@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-The stack is local-only. There is no production deployment, on-call rotation, or alert routing yet. This runbook covers local operations and the failure modes most likely while developing the stack. Phase 1 established the topology, health/readiness, and data layer; Phase 2 added email/password auth and API-key management; Phase 3 added the credit ledger service and dashboard credit reads; Phase 4 added the OpenAI-compatible `/v1` inference surface with API-key scopes, request size caps, rate limiting, and the reserve/settle/refund lifecycle; Phase 5 added Stripe Checkout and worker-executed webhook credit grants. Later-phase tasks are marked TODO.
+The stack is local-only. There is no production deployment, on-call rotation, or alert routing yet. This runbook covers local operations and the failure modes most likely while developing the stack. Phase 1 established the topology, health/readiness, and data layer; Phase 2 added email/password auth and API-key management; Phase 3 added the credit ledger service and dashboard credit reads; Phase 4 added the OpenAI-compatible `/v1` inference surface with API-key scopes, request size caps, rate limiting, and the reserve/settle/refund lifecycle; Phase 5 added Stripe Checkout and worker-executed webhook credit grants. Phase 6 adds scheduled reservation expiry, hourly usage rollups, daily read-only reconciliation, low-credit alerts, and optional Resend email. Usage dashboard endpoints and production deployment remain TODO.
 
 ## Start and stop
 
@@ -36,7 +36,7 @@ Expected Phase 1 behavior:
 - `/healthz` returns `{"status":"ok"}` while the API process is running.
 - `/readyz` returns 200 only when Postgres, Redis, and LiteLLM are reachable; otherwise 503 with per-dependency status.
 - LiteLLM started Phase 1 with an empty model list; liveness existed, but no inference routes were configured. (Phase 4 wires inference through LiteLLM while keeping `model_list` empty locally — see the Phase 4 section below.)
-- Worker job stubs return `{"status":"noop", "job": ...}`; no credits move yet.
+- Worker jobs run privately on the ARQ queue. Expiry runs every minute; usage rollups hourly at :00:05 UTC; low-credit alerts hourly at :05; read-only reconciliation daily at 02:00 UTC. Stripe grants remain event-driven.
 
 Expected Phase 2 behavior:
 
@@ -66,7 +66,15 @@ Expected Phase 5 behavior (Stripe):
 - With test-mode Stripe values configured, `POST /billing/checkout` (JWT) returns `201` with `checkout_url`, `session_id`, `amount_cents`, `credits`, and `microcredits`, and creates a `payments` row with `status = pending`. It grants **no** credits.
 - `POST /webhooks/stripe` has no JWT. A verified signature produces `200 {"status":"queued"}` (first delivery) or `200 {"status":"already_processed"}` (replay); a bad signature produces `400 {"code":"invalid_signature"}`. The handler never grants credits inline.
 - The private worker consumes `process_webhook`, calls `grant_purchase` with `idempotency_key = stripe:<session_id>`, sets `payments.status = "completed"`, and sets `webhook_events.processed_at`. Five deliveries → one grant.
-- **No receipt email is sent yet.** Email is deferred to Phase 6; do not treat a missing receipt as a failed payment.
+- Receipt email is optional. Configure `RESEND_API_KEY` and `EMAIL_FROM` on the worker to enable it; email delivery failures do not roll back or reverse a successful credit grant.
+
+## Phase 6 worker troubleshooting
+
+- Inspect worker logs with `docker compose logs --tail=200 worker`; jobs emit structured summaries and do not log prompt/completion bodies or recipient email addresses.
+- The `usage_rollups` table is a rebuildable reporting cache derived from `usage_events`; it is not billing authority. A rollup upserts the prior complete UTC hour and can safely be retried.
+- Reconciliation is read-only. Alerts include aggregate mismatch counts and a capped set of opaque user IDs; never repair balances manually or mutate the ledger.
+- For low-credit email, verify `WORKER_LOW_CREDIT_THRESHOLD_MICROCREDITS`, `RESEND_API_KEY`, `EMAIL_FROM`, and Redis availability (dedupe depends on Redis). A configured threshold of `0` disables the job.
+- Alert webhook delivery is optional via `ALERT_WEBHOOK_URL`; alert delivery failures are logged and do not interrupt reconciliation.
 
 ## Common failures
 
@@ -112,7 +120,7 @@ Expected Phase 5 behavior (Stripe):
 | Settle/refund returns `404 reservation_not_found` | Reservation unknown, or it belongs to another user (existence is deliberately not revealed) | Use the owning account and the exact `request_id` used at reserve time. Do not weaken the 404 behavior. |
 | Settle returns `410 reservation_expired` | The reservation passed `expires_at` (default 15 minutes) and can no longer be settled | The hold is freed via `release_expired`. Re-reserve with a new `request_id` if the work must be retried; do not extend or edit the old reservation. |
 | Operation returns `409 idempotency_conflict` | An idempotency key was reused with different parameters | Retries must repeat the original key **and** parameters to get the original outcome; new work needs a new key. Never delete ledger rows to "fix" a conflict. |
-| Open reservations pile up past `expires_at` | The worker `expire_reservations` job body is still a stub | Invoke the credit service's `release_expired` operation (service layer) in local testing; reserved credits are freed only when it runs. Worker scheduling is later-phase wiring. |
+| Open reservations pile up past `expires_at` | Worker schedule or database connectivity issue | Check `docker compose logs worker`; confirm the ARQ process is connected to Redis/Postgres and `expire_reservations` runs each minute. The job calls the shared `CreditService.release_expired` and never changes total balance. |
 
 ### Ledger vs balance consistency
 
@@ -164,7 +172,7 @@ SELECT
 | `webhook_events.processed_at` set but `payments.status` still `pending` | Worker partially failed or was interrupted after the ledger grant | Check the `credit_ledger` row with `idempotency_key = stripe:<session_id>` **before** retrying. If the grant exists, only reconcile the payment status; re-running the grant is a no-op but must not be duplicated. |
 | Duplicate grant symptoms: two `purchase` ledger rows for one Checkout session, or balance credited twice | Ledger idempotency key bypassed, or `webhook_events` rows were deleted to force a replay | Stop retries immediately. Check `credit_ledger` for all rows with the `stripe:<session_id>` idempotency key and the `payments`/`webhook_events` rows. Preserve evidence, then escalate for a compensating ledger entry — never delete ledger rows. |
 | Replay returned `200 {"status":"already_processed"}` but the first job failed | Event recorded but worker failed; replay alone will not requeue | See "Safely replay a failed event" below. Do **not** delete the `webhook_events` row. |
-| No receipt email after a successful top-up | Receipt email is deferred to Phase 6 | Expected. There is no email sent by Phase 5 code; check credits via `GET /dashboard/credits`, not your inbox. |
+| No receipt email after a successful top-up | Resend may be unconfigured or delivery may have failed | Check worker logs for `email_delivery`/`email_delivery_failed`; verify `RESEND_API_KEY` and `EMAIL_FROM`. Confirm credits via `GET /dashboard/credits`; email is not part of payment settlement. |
 
 ### Query webhook/payment state (read-only)
 

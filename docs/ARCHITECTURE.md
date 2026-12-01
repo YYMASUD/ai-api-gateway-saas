@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Phase 1 establishes a local, production-shaped topology and security boundaries. Phase 2 adds self-built email/password authentication and API-key lifecycle management in FastAPI. Phase 3 adds the credit ledger service (reserve/settle/refund/release_expired/grant_purchase) and owner-only dashboard credit reads. Phase 4 wires the OpenAI-compatible `/v1` inference surface (`GET /v1/models`, `POST /v1/chat/completions` with streaming and non-streaming) through LiteLLM, adding API-key scope enforcement, request size caps, Redis-backed rate limiting, and the reserve/settle/refund lifecycle end-to-end. Phase 5 adds Stripe Checkout top-ups (`POST /billing/checkout`) and the signature-verified webhook receiver (`POST /webhooks/stripe`); the API records and queues events, and the **worker grants credits** idempotently into the shared ledger. Service code for health/readiness, configuration, persistence models, security helpers, structured logging, auth, key management, the credit ledger, inference routing, and billing ingestion is implemented; receipt email (Phase 6), usage dashboards, and observability remain later phases. LiteLLM runs **stateless** (no database, no virtual keys); provider/model selection is still pending product sign-off.
+Phase 1 establishes a local, production-shaped topology and security boundaries. Phase 2 adds self-built email/password authentication and API-key lifecycle management in FastAPI. Phase 3 adds the credit ledger service (reserve/settle/refund/release_expired/grant_purchase) and owner-only dashboard credit reads. Phase 4 wires the OpenAI-compatible `/v1` inference surface (`GET /v1/models`, `POST /v1/chat/completions` with streaming and non-streaming) through LiteLLM, adding API-key scope enforcement, request size caps, Redis-backed rate limiting, and the reserve/settle/refund lifecycle end-to-end. Phase 5 adds Stripe Checkout top-ups (`POST /billing/checkout`) and the signature-verified webhook receiver (`POST /webhooks/stripe`); the API records and queues events, and the **worker grants credits** idempotently into the shared ledger. Service code for health/readiness, configuration, persistence models, security helpers, structured logging, auth, key management, the credit ledger, inference routing, billing ingestion, and Phase 6 worker jobs is implemented; usage dashboard endpoints and production observability remain later phases. LiteLLM runs **stateless** (no database, no virtual keys); provider/model selection is still pending product sign-off.
 
 This document describes the intended architecture and marks which parts are actually implemented.
 
@@ -50,7 +50,7 @@ Rules enforced by configuration:
 2. `web` does not reach Postgres, Redis, or LiteLLM. Its `NEXT_PUBLIC_*` values are public origins only.
 3. `api` is the only service that holds `LITELLM_MASTER_KEY` and calls LiteLLM.
 4. Provider keys are injected only into the LiteLLM container from a secrets manager and referenced by `os.environ/<NAME>` in `infra/litellm/config.yaml`.
-5. `worker` has no published port and consumes only private queue/datastore URLs. In Phase 1 its job bodies are no-ops that return `{"status": "noop", "job": ...}`.
+5. `worker` has no published port and consumes only private queue/datastore URLs. Phase 6 scheduled tasks handle expiry, rollups, alerts, and read-only reconciliation; Stripe processing remains event-driven.
 
 ## Request flow (Phase 4 inference)
 
@@ -62,7 +62,7 @@ Rules enforced by configuration:
 6. **Forward.** FastAPI calls stateless LiteLLM over the private network with the master key, forwarding the model alias and sanitized request fields. Streaming requests are proxied as unbuffered SSE.
 7. **LiteLLM routing.** LiteLLM selects a configured provider deployment and calls the upstream provider. Provider credentials never leave LiteLLM. With the approved local-only `model_list: []`, there is no routable deployment: a real inference call returns `502 upstream_error` and FastAPI fully refunds the reservation (expected local behavior).
 8. **Settle and record.** FastAPI records a `usage_events` row (idempotent on `request_id`), settles the reservation (closing it `settled`, debiting actual cost, freeing the unused difference), and returns an OpenAI-compatible response/error. On upstream failure (`502`/`504`) the reservation is refunded/released rather than settled. If a streaming client disconnects, only tokens actually produced are charged and usage status is `partial`.
-9. Background workers roll up usage, release expired reservations (`release_expired`), process webhook events, and send email; worker job bodies and scheduling are later-phase wiring.
+9. Background workers roll up usage, release expired reservations (`release_expired`), process webhook events, reconcile accounting read-only, and optionally send email. Phase 6 job bodies and schedules are implemented.
 
 As of Phase 4, steps 2–8 are implemented for `/v1` (size caps, validation, auth/scope, rate limiting, reservations, LiteLLM forwarding, settlement/refund, and usage events). LiteLLM remains **stateless**: FastAPI/PostgreSQL is authoritative for auth, billing, spend caps, and usage; there is no LiteLLM database and no virtual keys. Provider/model selection is still **pending product sign-off**, so local dev keeps `model_list: []` and seeds one zero-priced `gateway-default` placeholder row. The implemented API surface is health/readiness, authentication, API-key lifecycle, owner-only dashboard credit reads, `/v1`, and (from Phase 5) Stripe Checkout/webhook ingestion (see `docs/API.md`). Usage dashboards and observability remain later-phase work.
 
@@ -98,7 +98,7 @@ Flow details:
 1. **Checkout:** `POST /billing/checkout` (JWT) validates the `pack_id` against the catalog and creates a `payments` row with `status = pending` before calling Stripe, so the payment can always be reconciled. It calls Stripe Checkout with the pack's configured Price ID, stores `stripe_session_id`, and returns `{checkout_url, session_id, amount_cents, credits, microcredits}`. Blank Stripe settings make the endpoint return `503 stripe_not_configured` (local-only default).
 2. **Webhook:** Stripe calls `POST /webhooks/stripe` with no JWT. FastAPI reads the **raw body**, verifies the `Stripe-Signature` header with `STRIPE_WEBHOOK_SECRET`, and returns `400 invalid_signature` on failure. On success it records the event idempotently in `webhook_events` (unique `stripe_event_id`), commits the row, then enqueues `process_webhook` for `checkout.session.completed` / `checkout.session.async_payment_succeeded` and returns `200 {"status":"queued"}`. A replay of an **unprocessed** event re-enqueues for recovery; a processed replay returns `200 {"status":"already_processed"}` without enqueueing. The 200 is returned quickly — no credit grant happens in the request path.
 3. **Worker grant:** the worker reads the stored event and payment from PostgreSQL and grants only a **paid, USD, catalog-matching** checkout. It validates payment ownership, amount, currency, session, and the exact `metadata.credits` value, then calls `grant_purchase` with `idempotency_key = stripe:<session_id>`. It marks `payments.status = "completed"`, writes `credits_granted`, and sets `webhook_events.processed_at`. Five deliveries still produce exactly one grant because the ledger idempotency key is unique; duplicate recovery jobs are safe.
-4. **Ledger:** the grant is an append-only positive `purchase` row in `credit_ledger`; `credit_balances` is updated materially. The gateway's `/v1` reserve/settle/refund flow then spends those credits as usual. Receipt email is **deferred to Phase 6**.
+4. **Ledger:** the grant is an append-only positive `purchase` row in `credit_ledger`; `credit_balances` is updated materially. The gateway's `/v1` reserve/settle/refund flow then spends those credits as usual. Receipt email is an optional Phase 6 worker action when Resend is configured.
 
 ## Shared API/worker package decision
 
@@ -107,7 +107,8 @@ The worker reuses the API's `CreditService` rather than reimplementing ledger ru
 - The API keeps its `app` module name; the worker package is `worker_app` so the two never collide on import.
 - The Compose `worker` build uses the **repository root** as its context (`dockerfile: apps/worker/Dockerfile`) so the image can `COPY apps/api` and pip-install it before the worker package. Pin sets are a superset in the worker so shared libraries resolve to identical versions.
 - CI installs the API package first (`pip install -e ./apps/api` from the repo root), then the worker with its dev extras (`pip install -e ".[dev]"` from `apps/worker`) before ruff/mypy/pytest.
-- The worker receives `DATABASE_URL` and `REDIS_URL` only. It does **not** receive `STRIPE_SECRET_KEY` or `STRIPE_WEBHOOK_SECRET`: it reads the already-recorded event from the DB and never calls Stripe. `EMAIL_*` is reserved for Phase 6.
+- The worker receives `DATABASE_URL` and `REDIS_URL`, optional Resend settings (`RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME`), alert routing (`ALERT_WEBHOOK_URL`), and operational thresholds. It does **not** receive `STRIPE_SECRET_KEY` or `STRIPE_WEBHOOK_SECRET`: it reads the already-recorded event from the DB and never calls Stripe.
+- Phase 6 jobs: reservation expiry every minute; usage rollup hourly at :00:05 UTC; low-credit alerts hourly at :05; read-only reconciliation daily at 02:00 UTC. Webhook processing stays event-driven. Rollups aggregate counts, token totals, and costs only; prompts/completions are not read or stored. Resend is disabled when its key/from address is blank.
 
 ## Data model (Phase 1–3 schema)
 
@@ -199,7 +200,7 @@ Terraform will own networking, managed data services, runtime services, IAM, rem
 - Money conversion is integer-only: `$1 = 1 credit` and `1 cent = 10,000 microcredits` (e.g. `pack_10` = 1000 cents = 10,000,000 microcredits).
 - The worker builds from the repository root and installs the API package so `CreditService` has one implementation; `app` (API) and `worker_app` (worker) are distinct module names.
 - Local defaults are blank Stripe variables; unconfigured Checkout returns `503` and unconfigured webhooks return `400`. All tests use mocks — no live Stripe calls.
-- Receipt email is deferred to Phase 6.
+- Receipt email is optional and uses the Phase 6 Resend worker integration.
 
 ## Decisions in Phase 1
 

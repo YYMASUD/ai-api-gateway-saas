@@ -1,17 +1,35 @@
-"""Reservation expiry job stub. Reservation lifecycle is implemented later."""
+"""Release expired credit reservations (Phase 6).
+
+Runs every minute. ``CreditService.release_expired`` already locks each
+reservation row and is safe against a concurrent settle, so this job only owns
+the session and the batch size.
+"""
+
+from __future__ import annotations
 
 from typing import Any
 
-from worker_app.jobs.common import JobResult
+import structlog
+from app.services.credit_service import CreditService  # type: ignore[import-untyped]
+
+from worker_app.config import WorkerSettings
+from worker_app.db import session_scope
+
+logger = structlog.get_logger(__name__)
 
 
-async def expire_reservations(ctx: dict[str, Any], *, batch_size: int = 100) -> JobResult:
-    """Expire stale credit reservations in bounded batches.
+async def expire_reservations(
+    ctx: dict[str, Any], *, batch_size: int | None = None
+) -> dict[str, Any]:
+    """Release up to the configured batch size of expired holds."""
+    del ctx
+    settings = WorkerSettings()  # type: ignore[call-arg]  # read from env.
+    limit = batch_size if batch_size is not None else settings.reservation_expiry_batch_size
+    async with session_scope() as session:
+        released = await CreditService(session).release_expired(session, limit=limit)
+    if released:
+        logger.info("reservations_expired", released=released)
+    return {"status": "ok", "job": "expire_reservations", "released": released}
 
-    Phase 1 only acknowledges the job. Later phases will release reserved funds
-    in a transaction after confirming the reservation has expired, using
-    ``batch_size`` to cap work per invocation.
-    """
-    del ctx, batch_size
-    # TODO(phase-2): release expired reservations and write audit records.
-    return {"status": "noop", "job": "expire_reservations"}
+
+__all__ = ["expire_reservations"]

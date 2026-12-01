@@ -13,6 +13,7 @@ EXPECTED_TABLES = {
     "credit_balances",
     "credit_reservations",
     "usage_events",
+    "usage_rollups",
     "payments",
     "webhook_events",
     "audit_logs",
@@ -85,8 +86,7 @@ REQUIRED_FIELDS: dict[str, set[str]] = {
         "upstream_provider",
         "created_at",
         "updated_at",
-    },
-    "payments": {
+    },    "payments": {
         "id",
         "user_id",
         "stripe_session_id",

@@ -37,6 +37,7 @@ TABLES = (
     "usage_events",
     "payments",
     "webhook_events",
+    "usage_rollups",
     "audit_logs",
     "api_keys",
     "model_pricing",

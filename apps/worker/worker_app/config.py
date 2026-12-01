@@ -46,6 +46,19 @@ class WorkerSettings(BaseSettings):
     result_ttl_seconds: int = Field(default=3600, ge=1)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(default="INFO")
 
+    # Operational jobs (non-secret).
+    low_credit_threshold_microcredits: int = Field(default=1_000_000, ge=0)
+    reconciliation_batch_size: int = Field(default=500, ge=1, le=5000)
+    reservation_expiry_batch_size: int = Field(default=500, ge=1, le=5000)
+    low_credit_batch_size: int = Field(default=500, ge=1, le=5000)
+    reconciliation_hour_utc: int = Field(default=2, ge=0, le=23)
+
+    # Optional integrations. Blank means "disabled" so local defaults boot.
+    resend_api_key: str = Field(default="", alias="RESEND_API_KEY")
+    email_from: str = Field(default="", alias="EMAIL_FROM")
+    email_from_name: str = Field(default="AI API Gateway", alias="EMAIL_FROM_NAME")
+    alert_webhook_url: str = Field(default="", alias="ALERT_WEBHOOK_URL")
+
     @field_validator("database_url")
     @classmethod
     def _database_url_not_blank(cls, value: str) -> str:

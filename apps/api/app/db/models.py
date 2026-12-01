@@ -249,6 +249,59 @@ class UsageEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
+class UsageRollup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Hourly per-user/per-model usage aggregate derived from ``usage_events``.
+
+    This table is a reporting cache, not billing authority: it is fully
+    rebuildable from ``usage_events`` and must never be used to settle credits.
+    The unique key makes the hourly upsert idempotent. Only token counts, cost,
+    and status counts are stored -- never prompt or completion content.
+    """
+
+    __tablename__ = "usage_rollups"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "model",
+            "window_start",
+            name="uq_usage_rollups_user_model_window",
+        ),
+        CheckConstraint("request_count >= 0", name="request_count_nonnegative"),
+        CheckConstraint("error_count >= 0", name="error_count_nonnegative"),
+        CheckConstraint("prompt_tokens >= 0", name="prompt_tokens_nonnegative"),
+        CheckConstraint("completion_tokens >= 0", name="completion_tokens_nonnegative"),
+        CheckConstraint("total_tokens >= 0", name="total_tokens_nonnegative"),
+        CheckConstraint("cost_microcredits >= 0", name="cost_nonnegative"),
+        Index("ix_usage_rollups_window", "window_start", "window_end"),
+        Index("ix_usage_rollups_user_window", "user_id", "window_start"),
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    request_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    error_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    prompt_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    completion_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    total_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    cost_microcredits: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+
+
 class Payment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "payments"
     __table_args__ = (
