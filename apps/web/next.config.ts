@@ -79,6 +79,9 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
   output: "standalone",
+  // The workspace preview proxies the dev server through a *.vercel.run host;
+  // Next blocks cross-origin dev requests unless that host is listed.
+  allowedDevOrigins: ["*.vercel.run"],
   async headers() {
     return [
       {
