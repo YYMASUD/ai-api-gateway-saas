@@ -73,6 +73,22 @@ class Settings(BaseSettings):
     stripe_success_url: str = "http://localhost:3000/dashboard/billing?checkout=success"
     stripe_cancel_url: str = "http://localhost:3000/dashboard/billing?checkout=cancelled"
 
+    # Phase 7 abuse controls. Settled spend for the current UTC day across all
+    # tenants; 0 disables the breaker. When tripped, /v1 refuses new inference
+    # with 503 until spend drops below the cap or an admin resets it.
+    global_daily_spend_cap_microcredits: int = Field(default=0, ge=0)
+
+    # Phase 8 observability. Every value is optional so local runs need no
+    # external monitoring service.
+    # Bearer token for /metrics. Empty in development exposes the endpoint for
+    # local scraping; in production an empty token makes /metrics return 404.
+    metrics_token: str = ""
+    sentry_dsn: str = ""
+    sentry_traces_sample_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    # OTLP/HTTP collector endpoint, for example http://otel-collector:4318.
+    otel_exporter_otlp_endpoint: str = ""
+    otel_service_name: str = "ai-api-gateway"
+
     @field_validator(
         "database_url", "redis_url", "litellm_master_key", "jwt_secret", "api_key_pepper"
     )

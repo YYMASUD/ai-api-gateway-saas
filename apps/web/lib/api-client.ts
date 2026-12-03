@@ -118,6 +118,114 @@ export interface UsageSummary {
   records: UsageRecord[];
 }
 
+/** Gateway-wide spend guard for the current UTC day. */
+export interface AdminCircuitBreaker {
+  day: string;
+  spent_microcredits: number;
+  baseline_microcredits: number;
+  cap_microcredits: number;
+  remaining_microcredits: number;
+  tripped: boolean;
+}
+
+/** `GET /admin/overview`: tenant and spend counters for the console header. */
+export interface AdminOverview {
+  users_total: number;
+  users_active: number;
+  users_suspended: number;
+  total_balance_microcredits: number;
+  spent_today_microcredits: number;
+  circuit_breaker: AdminCircuitBreaker;
+}
+
+export type AdminUserStatus = "active" | "suspended";
+
+/** One row of `GET /admin/users`. */
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  display_name: string | null;
+  role: string;
+  status: string;
+  balance_microcredits: number;
+  reserved_microcredits: number;
+  spend_cap_monthly_microcredits: number | null;
+  created_at: string;
+  last_login_at: string | null;
+}
+
+export interface AdminUserListResponse {
+  items: AdminUserSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AdminUserListQuery {
+  query?: string;
+  status?: AdminUserStatus | "";
+  limit?: number;
+  offset?: number;
+}
+
+export interface AdminUserUsageSummary {
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cost_microcredits: number;
+}
+
+/** `GET /admin/users/{id}`: a single tenant with 7-day usage. */
+export interface AdminUserDetail {
+  id: string;
+  email: string;
+  display_name: string | null;
+  role: string;
+  status: string;
+  created_at: string;
+  last_login_at: string | null;
+  balance_microcredits: number;
+  reserved_microcredits: number;
+  spend_cap_monthly_microcredits: number | null;
+  active_key_count: number;
+  usage_last_7_days: AdminUserUsageSummary;
+}
+
+/** Key metadata returned by `GET /admin/users/{id}/keys`. */
+export type AdminUserKey = ApiKey;
+
+/** One append-only admin action entry. */
+export interface AdminAuditLogEntry {
+  id: string;
+  actor_id: string | null;
+  actor_type: string;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  ip: string | null;
+  created_at: string;
+  metadata: Record<string, unknown> | null;
+}
+
+export interface AdminAuditLogQuery {
+  actor_id?: string;
+  action?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface AdminCreditAdjustment {
+  /** Signed integer microcredits; must not be zero. */
+  amount_microcredits: number;
+  reason: string;
+  idempotency_key: string;
+}
+
+/** The breaker may be returned bare or wrapped, depending on the router. */
+export type AdminCircuitBreakerPayload =
+  | AdminCircuitBreaker
+  | { circuit_breaker: AdminCircuitBreaker };
+
 /**
  * Owner-only wallet state in integer microcredits (`GET /dashboard/credits`).
  * `available_microcredits` equals `balance - reserved`.
@@ -227,7 +335,7 @@ export interface ApiClientOptions {
 }
 
 export interface RequestOptions {
-  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   signal?: AbortSignal;
 }
@@ -301,6 +409,39 @@ export interface ApiClient {
   getBillingSummary(): Promise<BillingSummary>;
   /** Later-phase placeholder: `GET /dashboard/usage` is not implemented yet. */
   getUsage(): Promise<UsageSummary>;
+  /** Admin-only counters (`GET /admin/overview`). */
+  getAdminOverview(): Promise<AdminOverview>;
+  /** Admin-only tenant search (`GET /admin/users`). */
+  listAdminUsers(query?: AdminUserListQuery): Promise<AdminUserListResponse>;
+  /** Admin-only tenant detail (`GET /admin/users/{id}`). */
+  getAdminUser(id: string): Promise<AdminUserDetail>;
+  /** Suspend or reactivate a tenant (`PATCH /admin/users/{id}`). */
+  updateAdminUserStatus(
+    id: string,
+    status: AdminUserStatus,
+  ): Promise<AdminUserDetail>;
+  /** Replace the monthly spend cap (`PUT /admin/users/{id}/spend-cap`). */
+  setAdminSpendCap(
+    id: string,
+    spendCapMonthlyMicrocredits: number,
+  ): Promise<AdminUserDetail>;
+  /** Key metadata for one tenant (`GET /admin/users/{id}/keys`). */
+  listAdminUserKeys(id: string): Promise<AdminUserKey[]>;
+  /** Revoke another tenant's key (`POST /admin/users/{id}/keys/{key_id}/revoke`). */
+  revokeAdminUserKey(id: string, keyId: string): Promise<void>;
+  /** Grant or debit credits (`POST /admin/users/{id}/credits`). */
+  adjustAdminUserCredits(
+    id: string,
+    body: AdminCreditAdjustment,
+  ): Promise<unknown>;
+  /** Audit trail page (`GET /admin/audit-logs`). */
+  listAdminAuditLogs(
+    query?: AdminAuditLogQuery,
+  ): Promise<AdminAuditLogEntry[]>;
+  /** Current breaker state (`GET /admin/circuit-breaker`). */
+  getAdminCircuitBreaker(): Promise<AdminCircuitBreakerPayload>;
+  /** Reset today's breaker (`POST /admin/circuit-breaker/reset`). */
+  resetAdminCircuitBreaker(): Promise<AdminCircuitBreakerPayload | void>;
 }
 
 export function createApiClient(options: ApiClientOptions = {}): ApiClient {
@@ -443,6 +584,62 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     // dashboard contract so this typed surface stays stable when they land.
     getBillingSummary: () => request<BillingSummary>("/dashboard/billing"),
     getUsage: () => request<UsageSummary>("/dashboard/usage"),
+    getAdminOverview: () => request<AdminOverview>("/admin/overview"),
+    listAdminUsers: ({ query, status, limit, offset } = {}) => {
+      const params = new URLSearchParams();
+      if (query) params.set("query", query);
+      if (status) params.set("status", status);
+      if (limit !== undefined) params.set("limit", String(limit));
+      if (offset !== undefined) params.set("offset", String(offset));
+      const qs = params.toString();
+      return request<AdminUserListResponse>(
+        `/admin/users${qs ? `?${qs}` : ""}`,
+      );
+    },
+    getAdminUser: (id) =>
+      request<AdminUserDetail>(`/admin/users/${encodeURIComponent(id)}`),
+    updateAdminUserStatus: (id, status) =>
+      request<AdminUserDetail>(`/admin/users/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: { status },
+      }),
+    setAdminSpendCap: (id, spendCapMonthlyMicrocredits) =>
+      request<AdminUserDetail>(
+        `/admin/users/${encodeURIComponent(id)}/spend-cap`,
+        {
+          method: "PUT",
+          body: { spend_cap_monthly_microcredits: spendCapMonthlyMicrocredits },
+        },
+      ),
+    listAdminUserKeys: (id) =>
+      request<AdminUserKey[]>(`/admin/users/${encodeURIComponent(id)}/keys`),
+    revokeAdminUserKey: (id, keyId) =>
+      request<void>(
+        `/admin/users/${encodeURIComponent(id)}/keys/${encodeURIComponent(keyId)}/revoke`,
+        { method: "POST" },
+      ),
+    adjustAdminUserCredits: (id, body) =>
+      request<unknown>(`/admin/users/${encodeURIComponent(id)}/credits`, {
+        method: "POST",
+        body,
+      }),
+    listAdminAuditLogs: ({ actor_id, action, limit, offset } = {}) => {
+      const params = new URLSearchParams();
+      if (actor_id) params.set("actor_id", actor_id);
+      if (action) params.set("action", action);
+      if (limit !== undefined) params.set("limit", String(limit));
+      if (offset !== undefined) params.set("offset", String(offset));
+      const qs = params.toString();
+      return request<AdminAuditLogEntry[]>(
+        `/admin/audit-logs${qs ? `?${qs}` : ""}`,
+      );
+    },
+    getAdminCircuitBreaker: () =>
+      request<AdminCircuitBreakerPayload>("/admin/circuit-breaker"),
+    resetAdminCircuitBreaker: () =>
+      request<AdminCircuitBreakerPayload>("/admin/circuit-breaker/reset", {
+        method: "POST",
+      }),
   };
 }
 

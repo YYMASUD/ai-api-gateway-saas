@@ -123,6 +123,14 @@ class MonthlySpendCapExceededError(APIError):
     code = "monthly_spend_cap_exceeded"
 
 
+class GlobalSpendCapExceededError(APIError):
+    """The platform-wide daily spend circuit breaker is open."""
+
+    status_code = 503
+    error_type = "api_error"
+    code = "global_spend_cap_reached"
+
+
 class IdempotencyConflictError(APIError):
     """An idempotency key was replayed with a different fingerprint."""
 

@@ -256,6 +256,54 @@ TODO: central log store, retention policy, alert rules, dashboards, and trace sa
 
 Production on-call ownership, paging, and severity definitions are TODO.
 
+## Production deployment (Phase 9)
+
+The stack is Terraform in `infra/terraform` and deploys through
+`.github/workflows/deploy.yml` on a `v*.*.*` tag.
+
+1. **Plan**: `cd infra/terraform && terraform init -backend-config=backend.hcl && terraform plan -var-file=envs/production.tfvars`.
+   State lives in S3 with DynamoDB locking; never commit `backend.hcl`, tfvars
+   with secrets, or `.terraform/`.
+2. **Apply**: apply from CI or an operator workstation with the deploy role.
+   The ALB, ECS services, RDS (PITR, 14-day retention), Redis (AOF, TLS,
+   encryption at rest) and Secrets Manager entries are created there.
+3. **Deploy**: push a tag. CI builds `api`, `worker`, `web` images to ECR,
+   runs `alembic upgrade head` as a one-off ECS task, forces a new deployment
+   and smoke-tests `/healthz` and `/readyz` through the ALB.
+4. **Rollback**: `aws ecs update-service --cluster <cluster> --service <svc>
+   --task-definition <previous-revision>`; the pipeline keeps the last
+   revision, and migrations are additive so the old image stays compatible.
+
+### Backups and restore drill
+
+RDS keeps automated backups (14 days, point-in-time recovery) and Redis keeps
+7 days of snapshots. Run the restore drill quarterly and after any schema
+change:
+
+```bash
+DATABASE_URL=postgresql://gateway@host/gateway scripts/db_restore_drill.sh
+```
+
+It dumps the source, restores into a scratch database, then prints wallet
+mismatches (must be 0), row counts and the alembic head. For a real incident,
+restore the RDS snapshot into a new instance and point `DATABASE_URL` at it
+before promoting.
+
+### Alerts
+
+`infra/monitoring/alerts.yml` covers upstream error rate > 5%, p95 latency,
+spend spikes, webhook failures, queue backlog, breaker state and reconciliation
+mismatch. CloudWatch alarms in `infra/terraform/observability.tf` cover the
+managed plane (ALB 5xx, unhealthy targets, RDS storage/CPU, Redis CPU) and
+publish to the `*-alerts` SNS topic.
+
+### Secrets
+
+Application secrets live in Secrets Manager under `<project>-<env>/app` and are
+injected into ECS tasks by key (`DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`,
+`API_KEY_PEPPER`, `METRICS_TOKEN`). Rotate by writing a new secret version and
+forcing a new deployment; no secret value belongs in tfvars or the repo.
+
 ## Later-phase runbook TODOs
 
 - Managed database/Redis failover and restore procedures

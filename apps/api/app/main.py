@@ -6,26 +6,31 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from redis.asyncio import Redis
 
 from app.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
+from app.core.metrics import PrometheusMiddleware
 from app.core.middleware import DashboardCORSMiddleware, RequestIDMiddleware
+from app.core.observability import init_observability
 from app.db.redis import create_redis_client
 from app.db.session import database_state
 from app.routers import (
+    account,
     admin,
     auth,
     billing,
     credits,
     dashboard,
     health,
+    ops,
     v1_chat,
     v1_models,
     webhooks,
 )
+from app.services.circuit_breaker import global_spend_guard
 
 logger = get_logger(__name__)
 
@@ -83,14 +88,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.add_middleware(RequestIDMiddleware)
     app.add_middleware(DashboardCORSMiddleware, allow_origins=resolved.cors_origins)
+    app.add_middleware(PrometheusMiddleware)
 
     register_exception_handlers(app)
+    init_observability(app, resolved)
 
     app.include_router(health.router)
+    app.include_router(ops.router)
     app.include_router(auth.router, prefix="/auth")
-    app.include_router(v1_chat.router, prefix="/v1")
+    app.include_router(v1_chat.router, prefix="/v1", dependencies=[Depends(global_spend_guard)])
     app.include_router(v1_models.router, prefix="/v1")
     app.include_router(dashboard.router, prefix="/dashboard")
+    app.include_router(account.router, prefix="/account")
     app.include_router(billing.router, prefix="/billing")
     app.include_router(webhooks.router, prefix="/webhooks")
     app.include_router(admin.router, prefix="/admin")

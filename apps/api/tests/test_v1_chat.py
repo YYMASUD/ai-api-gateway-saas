@@ -715,3 +715,57 @@ def test_chat_content_never_logged(app: FastAPI, capsys: pytest.CaptureFixture[s
     captured = capsys.readouterr().out
     assert PROMPT_SECRET not in captured
     assert COMPLETION_SECRET not in captured
+
+
+
+
+def test_chat_outcomes_are_counted_in_prometheus_metrics(app: FastAPI) -> None:
+    from prometheus_client import REGISTRY
+
+    model = "gateway-default"
+
+    def _value(name: str, labels: dict[str, str]) -> float:
+        return REGISTRY.get_sample_value(name, labels) or 0.0
+
+    def _chat(model_id: str, status: str) -> float:
+        return _value("gateway_chat_requests_total", {"model": model_id, "status": status})
+
+    reserved_before = _value(
+        "gateway_credits_reserved_microcredits_total", {"model": model}
+    )
+    settled_before = _value(
+        "gateway_credits_settled_microcredits_total", {"model": model}
+    )
+    success_before = _chat(model, "success")
+    upstream_before = _value(
+        "gateway_upstream_errors_total", {"model": model, "error_code": "upstream_client_error"}
+    )
+    upstream_chat_before = _chat(model, "upstream_error")
+    rate_before = _value("gateway_rate_limit_hits_total", {"scope": "requests"})
+
+    harness = _harness(app, rows=[_pricing_row(input_price=100, output_price=200)])
+    assert _post(harness, _body()).status_code == 200
+    assert _chat(model, "success") == success_before + 1
+    assert _value(
+        "gateway_credits_reserved_microcredits_total", {"model": model}
+    ) > reserved_before
+    assert _value(
+        "gateway_credits_settled_microcredits_total", {"model": model}
+    ) > settled_before
+
+    relay = {"error": {"message": "bad", "type": "invalid_request_error", "code": "bad"}}
+    failing = _harness(
+        app,
+        rows=[_pricing_row(input_price=100, output_price=200)],
+        llm=FakeLLM(exc=UpstreamClientError(relay, 400)),
+    )
+    assert _post(failing, _body()).status_code == 400
+    assert _value(
+        "gateway_upstream_errors_total",
+        {"model": model, "error_code": "upstream_client_error"},
+    ) == (upstream_before + 1)
+    assert _chat(model, "upstream_error") == upstream_chat_before + 1
+
+    limited = _harness(app, limiter=StubLimiter(deny_rate=True))
+    assert _post(limited, _body()).status_code == 429
+    assert _value("gateway_rate_limit_hits_total", {"scope": "requests"}) == rate_before + 1

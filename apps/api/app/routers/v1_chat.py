@@ -55,6 +55,14 @@ from app.core.errors import (
     error_body,
 )
 from app.core.logging import get_logger
+from app.core.metrics import (
+    CHAT_LATENCY,
+    CHAT_REQUESTS,
+    CREDITS_RESERVED,
+    CREDITS_SETTLED,
+    RATE_LIMIT_HITS,
+    UPSTREAM_ERRORS,
+)
 from app.core.rate_limit import RateLimiter
 from app.db.session import database_state
 from app.schemas.v1 import ChatCompletionRequest
@@ -119,6 +127,29 @@ def _sanitise_request_id(value: str | None) -> str:
 
 def _elapsed_ms(started: float) -> int:
     return int((time.perf_counter() - started) * 1000)
+
+
+def _record_chat(model: str, status: str, started: float) -> None:
+    """Count one chat outcome; metrics must never break the request path."""
+    try:
+        CHAT_REQUESTS.labels(model=model, status=status).inc()
+        CHAT_LATENCY.labels(model=model, status=status).observe(time.perf_counter() - started)
+    except Exception:  # pragma: no cover - collector registration issues
+        logger.debug("chat_metric_record_failed")
+
+
+def _record_upstream_error(model: str, error_code: str) -> None:
+    try:
+        UPSTREAM_ERRORS.labels(model=model, error_code=error_code).inc()
+    except Exception:  # pragma: no cover
+        logger.debug("upstream_metric_record_failed")
+
+
+def _record_settled(model: str, charged: int) -> None:
+    try:
+        CREDITS_SETTLED.labels(model=model).inc(charged)
+    except Exception:  # pragma: no cover
+        logger.debug("settled_metric_record_failed")
 
 
 def _request_too_large(cap: int) -> APIError:
@@ -403,9 +434,11 @@ async def chat_completions(
     try:
         await limiter.check_request_rate(principal.api_key_id)
     except RateLimitError as rate_error:
+        RATE_LIMIT_HITS.labels(scope="requests").inc()
         return _error_response(rate_error, retry_after=rate_error.retry_after)
     acquired = await limiter.acquire_concurrency(principal.api_key_id)
     if not acquired:
+        RATE_LIMIT_HITS.labels(scope="concurrency").inc()
         concurrency_error = RateLimitError(
             "Too many concurrent requests", code="rate_limit_exceeded", retry_after=1
         )
@@ -428,6 +461,7 @@ async def chat_completions(
         )
         reserved_amount = int(reservation.amount_microcredits)
         reservation_id = str(reservation.id)
+        CREDITS_RESERVED.labels(model=payload.model).inc(reserved_amount)
 
         forwarded: dict[str, Any] = payload.model_dump(exclude_none=True)
         if payload.stream:
@@ -489,6 +523,9 @@ async def _run_non_stream(
     try:
         body = await llm.chat_completion(payload, request_id=request_id)
     except UpstreamClientError as exc:
+        error_code = getattr(exc, "code", "upstream_error")
+        _record_upstream_error(model, error_code)
+        _record_chat(model, "upstream_error", started)
         await _refund_and_record(
             billing,
             principal=principal,
@@ -497,10 +534,11 @@ async def _run_non_stream(
             provider=provider,
             reservation_id=reservation_id,
             started=started,
-            error_code=getattr(exc, "code", "upstream_error"),
+            error_code=error_code,
         )
         return JSONResponse(status_code=exc.status_code, content=exc.body)
     except (UpstreamTimeoutError, APIError) as exc:
+        _record_chat(model, "error", started)
         await _refund_and_record(
             billing,
             principal=principal,
@@ -527,6 +565,7 @@ async def _run_non_stream(
             request_id=request_id,
             reserved_amount=reserved_amount,
         )
+        _record_settled(model, charged)
         await billing.record_usage(
             UsageRecord(
                 user_id=principal.user_id,
@@ -545,6 +584,7 @@ async def _run_non_stream(
         )
     except Exception as exc:
         logger.warning("post_success_billing_failed", error_type=type(exc).__name__)
+    _record_chat(model, "success", started)
     return JSONResponse(status_code=200, content=body)
 
 
@@ -640,7 +680,10 @@ async def _stream_events(job: _StreamJob) -> AsyncIterator[str]:
                     yield line + "\n\n"
                 completed = True
         except UpstreamClientError as exc:
+            error_code = getattr(exc, "code", "upstream_error")
+            _record_upstream_error(job.model, error_code)
             if not produced:
+                _record_chat(job.model, "upstream_error", job.started)
                 await _refund_and_record(
                     job.billing,
                     principal=job.principal,
@@ -649,16 +692,18 @@ async def _stream_events(job: _StreamJob) -> AsyncIterator[str]:
                     provider=job.provider,
                     reservation_id=job.reservation_id,
                     started=job.started,
-                    error_code=getattr(exc, "code", "upstream_error"),
+                    error_code=error_code,
                 )
                 yield f"data: {json.dumps(exc.body)}\n\n"
                 yield "data: [DONE]\n\n"
                 return
+            _record_chat(job.model, "partial", job.started)
             await _settle_partial(job, text_length=text_length, usage=final_usage)
             yield "data: [DONE]\n\n"
             return
         except (UpstreamTimeoutError, APIError) as exc:
             if not produced:
+                _record_chat(job.model, "error", job.started)
                 await _refund_and_record(
                     job.billing,
                     principal=job.principal,
@@ -673,15 +718,18 @@ async def _stream_events(job: _StreamJob) -> AsyncIterator[str]:
                 yield f"data: {json.dumps(envelope)}\n\n"
                 yield "data: [DONE]\n\n"
                 return
+            _record_chat(job.model, "partial", job.started)
             await _settle_partial(job, text_length=text_length, usage=final_usage)
             yield "data: [DONE]\n\n"
             return
         except (asyncio.CancelledError, GeneratorExit):
             # Client disconnect: charge exactly what was produced, then stop.
+            _record_chat(job.model, "disconnected", job.started)
             await _finalize_disconnect(job, text_length=text_length, usage=final_usage)
             raise
 
         if completed:
+            _record_chat(job.model, "success", job.started)
             await _finalize_success(job, text_length=text_length, usage=final_usage)
     finally:
         await job.limiter.release_concurrency(job.api_key_id)
@@ -704,6 +752,7 @@ async def _finalize_success(
             request_id=job.request_id,
             reserved_amount=job.reserved_amount,
         )
+        _record_settled(job.model, charged)
         await job.billing.record_usage(
             UsageRecord(
                 user_id=job.principal.user_id,
@@ -739,6 +788,7 @@ async def _settle_partial(
             request_id=job.request_id,
             reserved_amount=job.reserved_amount,
         )
+        _record_settled(job.model, charged)
         await job.billing.record_usage(
             UsageRecord(
                 user_id=job.principal.user_id,
@@ -803,6 +853,7 @@ async def _finalize_disconnect(
             request_id=job.request_id,
             reserved_amount=job.reserved_amount,
         )
+        _record_settled(job.model, charged)
         await job.billing.record_usage(
             UsageRecord(
                 user_id=job.principal.user_id,

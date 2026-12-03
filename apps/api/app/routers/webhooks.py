@@ -20,6 +20,7 @@ from app.config import Settings
 from app.core.auth import request_settings
 from app.core.errors import UpstreamError, WebhookSignatureError
 from app.core.logging import get_logger
+from app.core.metrics import WEBHOOK_FAILURES
 from app.db.session import get_db
 from app.services.job_queue import PROCESS_WEBHOOK_JOB, JobQueue, get_job_queue
 from app.services.stripe_service import construct_event
@@ -60,6 +61,7 @@ async def _enqueue(
     try:
         await job_queue.enqueue_job(PROCESS_WEBHOOK_JOB, event_id=str(event_row_id))
     except Exception:
+        WEBHOOK_FAILURES.labels(event_type=event_type, reason="enqueue").inc()
         # Log only opaque identifiers: exception text from the queue/Stripe can
         # echo customer or card data. Leave processed_at NULL so the next Stripe
         # delivery re-enqueues this same row.
@@ -102,7 +104,11 @@ async def stripe_webhook(
     if not webhook_secret:
         raise WebhookSignatureError("Stripe webhook secret is not configured")
 
-    event = construct_event(payload, sig_header, webhook_secret)
+    try:
+        event = construct_event(payload, sig_header, webhook_secret)
+    except WebhookSignatureError:
+        WEBHOOK_FAILURES.labels(event_type="unknown", reason="signature").inc()
+        raise
     stripe_event_id = str(getattr(event, "id", "") or "")
     event_type = str(getattr(event, "type", "") or "")
     if not stripe_event_id:

@@ -120,3 +120,7 @@ audit.json
 sbom.json
 junit.xml
 test-report.xml
+backend.hcl
+.terraform.lock.hcl
+terraform.tfvars
+*.auto.tfvars

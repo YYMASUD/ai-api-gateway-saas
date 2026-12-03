@@ -6,3 +6,7 @@ environment  = "staging"
 tags = {
   owner = ""
 }
+api_image    = "123456789012.dkr.ecr.us-east-1.amazonaws.com/ai-api-gateway-saas-staging/api:PLACEHOLDER"
+worker_image = "123456789012.dkr.ecr.us-east-1.amazonaws.com/ai-api-gateway-saas-staging/worker:PLACEHOLDER"
+web_image    = "123456789012.dkr.ecr.us-east-1.amazonaws.com/ai-api-gateway-saas-staging/web:PLACEHOLDER"
+alert_email  = ""

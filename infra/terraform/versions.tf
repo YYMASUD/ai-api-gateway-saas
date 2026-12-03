@@ -1,26 +1,42 @@
-# Terraform skeleton (Phase 1 placeholder).
+# Terraform configuration for the gateway's production infrastructure (Phase 9).
 #
-# This directory intentionally provisions nothing yet. Add cloud/provider
-# resources in the deployment phase, with remote state, encryption, and no
-# secrets in source or tfvars.
+# State lives in S3 with DynamoDB locking; the backend block is partial and is
+# completed at init time (`terraform init -backend-config=...`) so no bucket
+# names or credentials are committed.
 
 terraform {
   required_version = ">= 1.9.0"
 
-  # Remote backend is configured in the deployment phase. Example shape only:
-  # backend "s3" {
-  #   bucket         = "<state-bucket>"
-  #   key            = "ai-api-gateway-saas/terraform.tfstate"
-  #   region         = "<region>"
-  #   encrypt        = true
-  #   dynamodb_table = "<lock-table>"
-  # }
+  backend "s3" {}
 
-  # Providers are selected in the deployment phase. Do not commit credentials.
-  # required_providers {
-  #   aws = {
-  #     source  = "hashicorp/aws"
-  #     version = "~> 5.0"
-  #   }
-  # }
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.60"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+
+  default_tags {
+    tags = local.common_tags
+  }
+}
+
+locals {
+  common_tags = merge(
+    {
+      project     = var.project_name
+      environment = var.environment
+      managed_by  = "terraform"
+    },
+    var.tags,
+  )
+  name_prefix = "${var.project_name}-${var.environment}"
 }

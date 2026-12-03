@@ -1,0 +1,129 @@
+# Continuous deployment for the gateway (Phase 9).
+#
+# Triggered by a version tag. Authenticates to AWS with GitHub OIDC (no static
+# keys), pushes immutable images to ECR, runs migrations as a one-off ECS task,
+# rolls the services and smoke-tests the ALB. Required repository variables:
+#   AWS_DEPLOY_ROLE_ARN, AWS_REGION, ECS_CLUSTER, API_SERVICE, WEB_SERVICE,
+#   WORKER_SERVICE, ALB_URL, MIGRATION_TASK_DEFINITION, SUBNETS, SECURITY_GROUP
+
+name: Deploy
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Existing tag to deploy (defaults to the pushed tag)"
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  IMAGE_TAG: ${{ inputs.image_tag || github.ref_name }}
+
+jobs:
+  images:
+    name: Build and push images
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        service: [api, worker, web]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0345131 # v4.0.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076 # v2.0.1
+
+      - name: Build and push ${{ matrix.service }}
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ vars.PROJECT_PREFIX }}/${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          image="${REGISTRY}/${REPOSITORY}:${IMAGE_TAG}"
+          docker build --pull -t "$image" "apps/${{ matrix.service }}"
+          docker push "$image"
+
+  migrate:
+    name: Run database migrations
+    needs: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0345131 # v4.0.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run alembic upgrade head as a one-off task
+        run: |
+          set -euo pipefail
+          task_arn=$(aws ecs run-task \
+            --cluster "${{ vars.ECS_CLUSTER }}" \
+            --task-definition "${{ vars.MIGRATION_TASK_DEFINITION }}" \
+            --launch-type FARGATE \
+            --network "awsvpcConfiguration={subnets=[${{ vars.SUBNETS }}],securityGroups=[${{ vars.SECURITY_GROUP }}],assignPublicIp=DISABLED}" \
+            --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "${{ vars.ECS_CLUSTER }}" --tasks "$task_arn"
+          exit_code=$(aws ecs describe-tasks --cluster "${{ vars.ECS_CLUSTER }}" --tasks "$task_arn" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+          if [ "$exit_code" != "0" ]; then
+            echo "Migration task exited with $exit_code"
+            exit 1
+          fi
+
+  deploy:
+    name: Roll services and smoke test
+    needs: migrate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0345131 # v4.0.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Force new deployment
+        run: |
+          set -euo pipefail
+          for service in "${{ vars.API_SERVICE }}" "${{ vars.WORKER_SERVICE }}" "${{ vars.WEB_SERVICE }}"; do
+            aws ecs update-service --cluster "${{ vars.ECS_CLUSTER }}" --service "$service" \
+              --force-new-deployment --query 'service.serviceName' --output text
+          done
+
+      - name: Wait for stability
+        run: |
+          set -euo pipefail
+          aws ecs wait services-stable --cluster "${{ vars.ECS_CLUSTER }}" \
+            --services "${{ vars.API_SERVICE }}" "${{ vars.WORKER_SERVICE }}" "${{ vars.WEB_SERVICE }}"
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          for path in /healthz /readyz; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --retry 5 --retry-delay 5 "${{ vars.ALB_URL }}${path}")
+            if [ "$code" != "200" ]; then
+              echo "Smoke test failed: ${path} returned ${code}"
+              exit 1
+            fi
+          done

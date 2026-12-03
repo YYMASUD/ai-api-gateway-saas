@@ -1,14 +1,114 @@
-# Placeholder alert rules (Phase 1). No routing/credentials configured yet.
-groups: []
-# Example shape only:
+# Alert rules for the AI API gateway (Phase 8).
 #
-# groups:
-#   - name: ai-api-gateway-saas
-#     rules:
-#       - alert: ApiDown
-#         expr: up{job="api"} == 0
-#         for: 5m
-#         labels:
-#           severity: critical
-#         annotations:
-#           summary: "API target is down"
+# Severities: critical pages the on-call engineer, warning opens a ticket.
+# Runbook: every alert links to the matching section of docs/RUNBOOK.md.
+groups:
+  - name: ai-api-gateway-availability
+    rules:
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway API target is down"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for 2 minutes."
+          runbook: "docs/RUNBOOK.md#api-down"
+
+      - alert: ApiHighErrorRate
+        expr: |
+          sum(rate(gateway_http_requests_total{status=~"5.."}[5m]))
+            /
+          sum(rate(gateway_http_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 5% of gateway requests return 5xx"
+          description: "5xx ratio is {{ $value | humanizePercentage }} over the last 5 minutes."
+          runbook: "docs/RUNBOOK.md#high-error-rate"
+
+  - name: ai-api-gateway-upstream
+    rules:
+      - alert: UpstreamErrorRateHigh
+        expr: |
+          sum(rate(gateway_upstream_errors_total[5m]))
+            /
+          sum(rate(gateway_chat_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Upstream (LiteLLM/provider) error rate above 5%"
+          description: "Upstream error ratio is {{ $value | humanizePercentage }}."
+          runbook: "docs/RUNBOOK.md#upstream-errors"
+
+      - alert: ChatP95LatencyHigh
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(gateway_chat_request_duration_seconds_bucket[5m]))
+          ) > 30
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Chat p95 latency above 30s"
+          description: "p95 chat latency is {{ $value | humanizeDuration }} over 10 minutes."
+          runbook: "docs/RUNBOOK.md#latency-spike"
+
+      - alert: CircuitBreakerOpen
+        expr: gateway_circuit_breaker_open == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Global daily spend circuit breaker is open"
+          description: "Inference is paused until the UTC day rolls over or an admin resets it."
+          runbook: "docs/RUNBOOK.md#spend-spike"
+
+  - name: ai-api-gateway-billing
+    rules:
+      - alert: SpendSpike
+        expr: |
+          sum(rate(gateway_credits_settled_microcredits_total[10m]))
+            > 3 * sum(rate(gateway_credits_settled_microcredits_total[1h] offset 1h))
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Settled spend is running 3x the preceding hour"
+          description: "Settled microcredits rate is {{ $value | humanize }} per second."
+          runbook: "docs/RUNBOOK.md#spend-spike"
+
+      - alert: ReconciliationMismatch
+        expr: sum(gateway_reconciliation_mismatches) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Wallet balances diverge from the credit ledger"
+          description: "{{ $value }} wallets mismatch the ledger at the last reconciliation run."
+          runbook: "docs/RUNBOOK.md#reconciliation-mismatch"
+
+  - name: ai-api-gateway-pipeline
+    rules:
+      - alert: WebhookFailures
+        expr: sum(rate(gateway_webhook_failures_total[10m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stripe webhook failures are above 0.1/s"
+          description: "Credits may not be granted after checkout; check the worker and queue."
+          runbook: "docs/RUNBOOK.md#webhook-failures"
+
+      - alert: QueueBacklog
+        expr: sum(gateway_queue_depth) > 500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ARQ queue backlog above 500 jobs"
+          description: "{{ $value }} jobs pending; the worker may be down or wedged."
+          runbook: "docs/RUNBOOK.md#queue-backlog"
