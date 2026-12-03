@@ -16,7 +16,7 @@ so logs, traces and the ``X-Request-ID`` response header correlate.
 from __future__ import annotations
 
 from collections.abc import MutableMapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -25,6 +25,9 @@ from starlette.types import ASGIApp
 
 from app.config import Settings
 from app.core.logging import get_logger
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from sentry_sdk.types import Event, Hint
 
 logger = get_logger(__name__)
 
@@ -60,7 +63,7 @@ def scrub_mapping(values: MutableMapping[str, Any]) -> None:
             values[key] = _REDACTED
 
 
-def scrub_event(event: dict[str, Any], hint: dict[str, Any] | None = None) -> dict[str, Any] | None:
+def scrub_event(event: Event, hint: Hint) -> Event | None:
     """Sentry ``before_send`` hook that strips PII before an event is sent.
 
     Prompts, completions and credentials are never stored by the gateway, but a
@@ -170,12 +173,12 @@ def init_tracing(app: Any, settings: Settings) -> bool:
             )
         )
         provider.add_span_processor(
-            BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{settings.otel_exporter_otlp_endpoint}/v1/traces"))
+            BatchSpanProcessor(
+                OTLPSpanExporter(endpoint=f"{settings.otel_exporter_otlp_endpoint}/v1/traces")
+            )
         )
         trace.set_tracer_provider(provider)
-        FastAPIInstrumentor.instrument_app(
-            app, excluded_urls="healthz,readyz,metrics"
-        )
+        FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz,readyz,metrics")
         HTTPXClientInstrumentor().instrument()
         SQLAlchemyInstrumentor().instrument()
         logger.info("tracing_initialised", endpoint=settings.otel_exporter_otlp_endpoint)

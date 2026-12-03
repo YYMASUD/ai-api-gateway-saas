@@ -268,8 +268,18 @@ def _body(
     return payload
 
 
-def _post(harness: Harness, payload: dict[str, Any], *, request_id: str | None = None) -> Any:
-    headers = {"X-Request-ID": request_id} if request_id else {}
+def _post(
+    harness: Harness,
+    payload: dict[str, Any],
+    *,
+    request_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> Any:
+    headers = {}
+    if request_id:
+        headers["X-Request-ID"] = request_id
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
     return harness.client.post("/v1/chat/completions", json=payload, headers=headers)
 
 
@@ -528,6 +538,50 @@ def test_chat_replay_of_settled_request_409(app: FastAPI) -> None:
     assert harness.llm.calls == []
 
 
+def test_chat_idempotency_key_takes_precedence_over_request_id(app: FastAPI) -> None:
+    harness = _harness(app)
+    service = CreditService(harness.credit_repo)
+
+    async def _seed() -> None:
+        created = await service.reserve(
+            None,
+            user_id=harness.user_id,
+            amount_microcredits=1,
+            request_id="sdk-retry-1",
+            api_key_id=uuid.UUID(harness.principal.api_key_id),
+        )
+        await service.settle(
+            None,
+            reservation_id=created.id,
+            cost_microcredits=0,
+            request_id="sdk-retry-1",
+        )
+
+    import asyncio
+
+    asyncio.run(_seed())
+
+    # A different X-Request-ID must not defeat the Idempotency-Key.
+    response = _post(
+        harness,
+        _body(),
+        request_id="brand-new-correlation-id",
+        idempotency_key="sdk-retry-1",
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "idempotency_conflict"
+    assert harness.llm.calls == []
+
+
+def test_chat_malformed_idempotency_key_is_rejected(app: FastAPI) -> None:
+    harness = _harness(app)
+    response = _post(harness, _body(), idempotency_key="not a valid key")
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_idempotency_key"
+    assert harness.llm.calls == []
+    assert harness.credit_repo.reservations == {}
+
+
 # ---------------------------------------------------------------------------
 # streaming
 # ---------------------------------------------------------------------------
@@ -717,8 +771,6 @@ def test_chat_content_never_logged(app: FastAPI, capsys: pytest.CaptureFixture[s
     assert COMPLETION_SECRET not in captured
 
 
-
-
 def test_chat_outcomes_are_counted_in_prometheus_metrics(app: FastAPI) -> None:
     from prometheus_client import REGISTRY
 
@@ -730,12 +782,8 @@ def test_chat_outcomes_are_counted_in_prometheus_metrics(app: FastAPI) -> None:
     def _chat(model_id: str, status: str) -> float:
         return _value("gateway_chat_requests_total", {"model": model_id, "status": status})
 
-    reserved_before = _value(
-        "gateway_credits_reserved_microcredits_total", {"model": model}
-    )
-    settled_before = _value(
-        "gateway_credits_settled_microcredits_total", {"model": model}
-    )
+    reserved_before = _value("gateway_credits_reserved_microcredits_total", {"model": model})
+    settled_before = _value("gateway_credits_settled_microcredits_total", {"model": model})
     success_before = _chat(model, "success")
     upstream_before = _value(
         "gateway_upstream_errors_total", {"model": model, "error_code": "upstream_client_error"}
@@ -746,12 +794,8 @@ def test_chat_outcomes_are_counted_in_prometheus_metrics(app: FastAPI) -> None:
     harness = _harness(app, rows=[_pricing_row(input_price=100, output_price=200)])
     assert _post(harness, _body()).status_code == 200
     assert _chat(model, "success") == success_before + 1
-    assert _value(
-        "gateway_credits_reserved_microcredits_total", {"model": model}
-    ) > reserved_before
-    assert _value(
-        "gateway_credits_settled_microcredits_total", {"model": model}
-    ) > settled_before
+    assert _value("gateway_credits_reserved_microcredits_total", {"model": model}) > reserved_before
+    assert _value("gateway_credits_settled_microcredits_total", {"model": model}) > settled_before
 
     relay = {"error": {"message": "bad", "type": "invalid_request_error", "code": "bad"}}
     failing = _harness(

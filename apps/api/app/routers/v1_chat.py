@@ -114,14 +114,41 @@ _MAX_REQUEST_ID_LENGTH = 128
 # ---------------------------------------------------------------------------
 
 
+def _is_valid_request_id(candidate: str) -> bool:
+    if not candidate or len(candidate) > _MAX_REQUEST_ID_LENGTH:
+        return False
+    return not any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in candidate)
+
+
 def _sanitise_request_id(value: str | None) -> str:
     if not value:
         return str(uuid.uuid4())
     candidate = value.strip()
-    if not candidate or len(candidate) > _MAX_REQUEST_ID_LENGTH:
+    if not _is_valid_request_id(candidate):
         return str(uuid.uuid4())
-    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in candidate):
-        return str(uuid.uuid4())
+    return candidate
+
+
+def _billing_request_id(request: Request) -> str:
+    """Return the idempotency key for billing.
+
+    ``Idempotency-Key`` wins so SDK clients that retry with the same header are
+    billed once; otherwise the (possibly client-supplied) ``X-Request-ID`` is
+    used. A malformed key is rejected rather than silently dropped, because
+    dropping it would make the retry non-idempotent.
+    """
+    supplied = request.headers.get("idempotency-key")
+    if supplied is None:
+        return _sanitise_request_id(getattr(request.state, "request_id", None))
+    candidate = supplied.strip()
+    if not _is_valid_request_id(candidate):
+        raise APIError(
+            f"Idempotency-Key must be 1-{_MAX_REQUEST_ID_LENGTH} printable characters",
+            status_code=400,
+            code="invalid_idempotency_key",
+            param="Idempotency-Key",
+            error_type="invalid_request_error",
+        )
     return candidate
 
 
@@ -447,7 +474,7 @@ async def chat_completions(
     release_here = True
     try:
         # --- 4. reservation (commit before upstream) ---------------------
-        request_id = _sanitise_request_id(getattr(request.state, "request_id", None))
+        request_id = _billing_request_id(request)
         prompt_estimate = estimate_prompt_tokens(payload.messages)
         output_budget = (
             payload.max_tokens if payload.max_tokens is not None else settings.max_output_tokens

@@ -290,6 +290,28 @@ async def test_reserve_monthly_cap_allows_exact_boundary() -> None:
     assert reservation.status == "open"
 
 
+async def test_reserve_monthly_cap_counts_outstanding_reservations() -> None:
+    """Open holds count against the cap, so concurrent requests cannot exceed it."""
+    user = make_user()
+    user.spend_cap_monthly_microcredits = 500
+    repo = FakeCreditRepository()
+    repo.register_user(user)
+    repo.seed_balance(user.id, 10_000)
+    service = CreditService(repo)
+
+    held = await service.reserve(
+        None, user_id=user.id, amount_microcredits=400, request_id="cap-hold-1"
+    )
+    assert held.status == "open"
+
+    with pytest.raises(MonthlySpendCapExceededError) as exc:
+        await service.reserve(
+            None, user_id=user.id, amount_microcredits=200, request_id="cap-hold-2"
+        )
+    assert exc.value.code == "monthly_spend_cap_exceeded"
+    assert (await service.get_balance(None, user_id=user.id)).reserved == 400
+
+
 async def test_reserve_monthly_cap_disabled_when_zero() -> None:
     user = make_user()
     user.spend_cap_monthly_microcredits = 0

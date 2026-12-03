@@ -394,9 +394,17 @@ async def test_low_credit_alerts_sends_once_per_24h(monkeypatch: pytest.MonkeyPa
         def scalars(self):
             return self
 
+    balance_pages = 0
+
     async def _exec(stmt):
+        nonlocal balance_pages
         sql = str(getattr(stmt, "compile", lambda: stmt)()).lower()
         if "credit_balances" in sql:
+            # Keyset pagination: one non-empty page, then the empty page that
+            # ends the job's while loop.
+            balance_pages += 1
+            if balance_pages % 2 == 0:
+                return _Stmt([])
             return _Stmt(
                 [
                     type(
@@ -429,13 +437,14 @@ async def test_low_credit_alerts_sends_once_per_24h(monkeypatch: pytest.MonkeyPa
 
     redis = FakeRedis()
     ctx = {"redis": redis}
+    sender = ResendEmailSender(api_key="key", email_from="billing@test.dev")
 
     with (
         _scope_patch("low_credit_alerts", session),
         patch("worker_app.jobs.low_credit_alerts.send_email", _send),
     ):
-        out1 = await low_credit_alerts(ctx, threshold_microcredits=1_000_000)
-        out2 = await low_credit_alerts(ctx, threshold_microcredits=1_000_000)
+        out1 = await low_credit_alerts(ctx, threshold_microcredits=1_000_000, email_sender=sender)
+        out2 = await low_credit_alerts(ctx, threshold_microcredits=1_000_000, email_sender=sender)
 
     assert out1["alerts"] == 1
     assert out2["alerts"] == 0
@@ -459,10 +468,16 @@ async def test_low_credit_alerts_redis_down_skips_sending(
         def all(self):
             return self._rows
 
+    balance_pages = 0
+
     async def _exec(stmt):
+        nonlocal balance_pages
         session.executes.append(stmt)
         sql = str(getattr(stmt, "compile", lambda: stmt)()).lower()
         if "credit_balances" in sql:
+            balance_pages += 1
+            if balance_pages % 2 == 0:
+                return _Stmt([])
             return _Stmt([type("Row", (), {"user_id": user_id, "available_microcredits": 1})()])
         if "users" in sql:
 
@@ -484,12 +499,13 @@ async def test_low_credit_alerts_redis_down_skips_sending(
 
     redis = FakeRedis(fail=True)
     ctx = {"redis": redis}
+    sender = ResendEmailSender(api_key="key", email_from="billing@test.dev")
 
     with (
         _scope_patch("low_credit_alerts", session),
         patch("worker_app.jobs.low_credit_alerts.send_email", _send),
     ):
-        out = await low_credit_alerts(ctx)
+        out = await low_credit_alerts(ctx, email_sender=sender)
 
     assert out["alerts"] == 0
 

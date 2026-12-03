@@ -92,8 +92,9 @@ async def update_user_status(
     session: SessionDep,
     actor: AdminDep,
 ) -> AdminUserDetail:
+    redis: Redis | None = getattr(request.app.state, "redis", None)
     return await _service(session).set_status(
-        actor=actor, user_id=user_id, status=body.status, ip=client_ip(request)
+        actor=actor, user_id=user_id, status=body.status, ip=client_ip(request), redis=redis
     )
 
 

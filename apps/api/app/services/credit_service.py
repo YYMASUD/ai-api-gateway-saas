@@ -412,8 +412,12 @@ class CreditService:
         if cap is None:
             cap = 0
         if cap > 0:
+            # Open holds count against the cap as well: checking settled spend
+            # alone lets concurrent requests each pass against the same figure
+            # and exceed the cap by one reservation per in-flight request.
             current_spend = await repo.month_settled_spend(user_id)
-            if current_spend + amount > cap:
+            open_holds = await repo.sum_open_reservations(user_id)
+            if current_spend + open_holds + amount > cap:
                 raise MonthlySpendCapExceededError("monthly spend cap would be exceeded")
 
         available = balance.balance - balance.reserved

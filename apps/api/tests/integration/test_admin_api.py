@@ -18,10 +18,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
+from app.core.errors import AuthenticationError
 from app.core.security import create_access_token
 from app.db.models import APIKey, AuditLog, CreditBalance, UsageEvent, User
 from app.db.session import get_db
 from app.main import create_app
+from app.services.api_key_service import APIKeyService, SQLAlchemyAPIKeyRepository
 
 REDIS_URL = "redis://127.0.0.1:6379/15"
 
@@ -267,6 +269,39 @@ async def test_admin_suspend_blocks_the_user_and_writes_an_audit_row(
 
 
 @pytest.mark.asyncio
+async def test_admin_suspend_purges_the_cached_api_key_principal(
+    api: tuple[httpx.AsyncClient, Settings],
+    session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+) -> None:
+    client, settings = api
+    async with session_factory() as session:
+        admin = await _make_user(session, email="root-cache@example.com", role="admin")
+        target = await _make_user(session, email="cache-suspend@acme.test", balance=1_000)
+        key_service = APIKeyService(SQLAlchemyAPIKeyRepository(session), settings, redis_client)
+        _, raw_key = await key_service.create_key(target.id, name="prod", scopes=["models:read"])
+        headers = _token(settings, admin.id)
+        target_id = str(target.id)
+        await session.commit()
+
+    # Warm the 60s principal cache exactly as a real request would.
+    async with session_factory() as session:
+        warm = APIKeyService(SQLAlchemyAPIKeyRepository(session), settings, redis_client)
+        assert (await warm.authenticate(raw_key)).user_id == target_id
+        await session.commit()
+
+    suspended = await client.patch(
+        f"/admin/users/{target_id}", json={"status": "suspended"}, headers=headers
+    )
+    assert suspended.status_code == 200
+
+    async with session_factory() as session:
+        fresh = APIKeyService(SQLAlchemyAPIKeyRepository(session), settings, redis_client)
+        with pytest.raises(AuthenticationError):
+            await fresh.authenticate(raw_key)
+
+
+@pytest.mark.asyncio
 async def test_admin_credit_adjustment_is_idempotent_and_rejects_overdraft(
     api: tuple[httpx.AsyncClient, Settings],
     session_factory: async_sessionmaker[AsyncSession],
@@ -349,9 +384,7 @@ async def test_admin_spend_cap_and_key_revocation(
     assert keys.status_code == 200
     assert [item["name"] for item in keys.json()] == ["staging"]
 
-    revoked = await client.post(
-        f"/admin/users/{target_id}/keys/{key_id}/revoke", headers=headers
-    )
+    revoked = await client.post(f"/admin/users/{target_id}/keys/{key_id}/revoke", headers=headers)
     assert revoked.status_code == 204
 
     after = await client.get(f"/admin/users/{target_id}/keys", headers=headers)

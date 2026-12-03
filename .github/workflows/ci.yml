@@ -172,6 +172,12 @@ jobs:
         env:
           NEXT_TELEMETRY_DISABLED: "1"
 
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+
+      - name: End-to-end journeys (desktop and phone)
+        run: npx playwright test --reporter=line
+
   worker:
     name: Worker lint, typecheck, test, build
     runs-on: ubuntu-latest

@@ -110,3 +110,9 @@ warn_unused_ignores = true
 warn_unused_configs = true
 show_error_codes = true
 exclude = ["app/db/migrations/"]
+
+# Tracing is an optional extra (pip install .[tracing]); CI type-checks without
+# it installed, so the OpenTelemetry modules have no stubs to check against.
+[[tool.mypy.overrides]]
+module = ["opentelemetry", "opentelemetry.*"]
+ignore_missing_imports = true

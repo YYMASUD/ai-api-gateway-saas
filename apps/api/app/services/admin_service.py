@@ -44,13 +44,9 @@ def _cap_value(value: int) -> int | None:
     return value if value > 0 else None
 
 
-def _summary(
-    user: User, balance: CreditBalance | int | None
-) -> AdminUserSummary:
+def _summary(user: User, balance: CreditBalance | int | None) -> AdminUserSummary:
     total = balance.balance if isinstance(balance, CreditBalance) else int(balance or 0)
-    reserved = (
-        balance.reserved if isinstance(balance, CreditBalance) else 0
-    )
+    reserved = balance.reserved if isinstance(balance, CreditBalance) else 0
     return AdminUserSummary(
         id=str(user.id),
         email=user.email,
@@ -214,9 +210,7 @@ class AdminService:
         await self._load_user(user_id)
         keys = (
             await self._session.execute(
-                select(APIKey)
-                .where(APIKey.user_id == user_id)
-                .order_by(APIKey.created_at.desc())
+                select(APIKey).where(APIKey.user_id == user_id).order_by(APIKey.created_at.desc())
             )
         ).scalars()
         return [
@@ -249,9 +243,7 @@ class AdminService:
             stmt = stmt.where(AuditLog.action == action)
         rows = (
             await self._session.execute(
-                stmt.order_by(AuditLog.created_at.desc(), AuditLog.id)
-                .limit(limit)
-                .offset(offset)
+                stmt.order_by(AuditLog.created_at.desc(), AuditLog.id).limit(limit).offset(offset)
             )
         ).scalars()
         return [
@@ -300,6 +292,7 @@ class AdminService:
         user_id: uuid.UUID,
         status: str,
         ip: str | None,
+        redis: Any | None = None,
     ) -> AdminUserDetail:
         user = await self._load_user(user_id)
         if user.id == actor.id and status == "suspended":
@@ -322,6 +315,19 @@ class AdminService:
             )
         )
         await self._session.flush()
+        if redis is not None and status == "suspended":
+            # Authentication caches the principal for up to a minute. Without
+            # this purge a suspended user's keys keep working for that window.
+            rows = await self._session.execute(
+                select(APIKey.key_hash).where(
+                    APIKey.user_id == user.id, APIKey.revoked_at.is_(None)
+                )
+            )
+            for (key_hash,) in rows.all():
+                try:
+                    await redis.delete(cache_key_for_hash(key_hash))
+                except Exception:  # pragma: no cover - cache outages fail open
+                    logger.warning("admin_user_suspend_cache_delete_failed")
         return await self.get_user(user_id)
 
     async def set_spend_cap(
@@ -424,10 +430,7 @@ class AdminService:
             )
         ).scalar_one_or_none()
         if existing is not None:
-            if (
-                existing.user_id != user.id
-                or existing.amount_microcredits != amount_microcredits
-            ):
+            if existing.user_id != user.id or existing.amount_microcredits != amount_microcredits:
                 raise IdempotencyConflictError(
                     "This idempotency key was already used for a different adjustment"
                 )
@@ -435,9 +438,7 @@ class AdminService:
 
         balance = (
             await self._session.execute(
-                select(CreditBalance)
-                .where(CreditBalance.user_id == user.id)
-                .with_for_update()
+                select(CreditBalance).where(CreditBalance.user_id == user.id).with_for_update()
             )
         ).scalar_one_or_none()
         if balance is None:

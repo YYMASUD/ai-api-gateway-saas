@@ -65,7 +65,12 @@ async def test_webhook_event_grants_credits_once_on_replay(
             type="checkout.session.completed",
             payload=_payload(user_id, payment_id),
         )
-        session.add_all([user, payment, event])
+        # No ORM relationships link these rows, so SQLAlchemy would batch the
+        # inserts in table order and hit the payments -> users foreign key
+        # first. Flush the user so the parent row exists before its children.
+        session.add(user)
+        await session.flush()
+        session.add_all([payment, event])
         await session.commit()
 
     first = await process_webhook({}, event_id=str(event_id))

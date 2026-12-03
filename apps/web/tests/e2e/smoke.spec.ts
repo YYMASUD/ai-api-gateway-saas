@@ -62,13 +62,25 @@ test("docs page documents the OpenAI-compatible example", async ({ page }) => {
   await expect(page.getByText(/return 502/i).first()).toBeVisible();
 });
 
-test("admin placeholder is reachable", async ({ page }) => {
+test("admin console renders its controls", async ({ page }) => {
   await page.goto("/admin");
 
   await expect(
     page.getByRole("heading", { name: "Admin", exact: true }),
   ).toBeVisible();
-  await expect(page.getByText(/operator-only controls/i)).toBeVisible();
+  await expect(
+    page.getByText("Tenant, spend and abuse controls for the gateway."),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Reset spend breaker" }),
+  ).toBeVisible();
+  // The console must not overflow the viewport on a phone or a laptop.
+  const overflow = await page.evaluate(
+    () =>
+      document.documentElement.scrollWidth -
+      document.documentElement.clientWidth,
+  );
+  expect(overflow).toBe(0);
 });
 
 test("responses carry the required security headers", async ({ request }) => {

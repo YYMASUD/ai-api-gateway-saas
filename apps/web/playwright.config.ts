@@ -16,8 +16,17 @@ export default defineConfig({
   use: {
     baseURL: BASE_URL,
     trace: "on-first-retry",
-    ...devices["Desktop Chrome"],
   },
+  projects: [
+    {
+      name: "desktop-chrome",
+      use: { ...devices["Desktop Chrome"] },
+    },
+    {
+      name: "mobile-chrome",
+      use: { ...devices["Pixel 5"] },
+    },
+  ],
   webServer: {
     command: `npm run dev -- --port ${PORT}`,
     url: BASE_URL,
