@@ -1,31 +1,60 @@
 # ai-api-gateway-saas
 
-Production-grade AI API gateway SaaS with credit billing, API keys, usage metering, and OpenAI-compatible routing.
+A production-grade AI API gateway sold as a SaaS. Users sign up, buy credits,
+create API keys, and call an **OpenAI-compatible** endpoint (`POST /v1/chat/completions`)
+that proxies to upstream models. The gateway owns authentication, per-request
+credit reservation and settlement, rate limiting, spend caps, usage metering,
+payments, and an operator console; the model proxy (LiteLLM) stays stateless.
 
-This repository implements **Phases 1–9**: the infrastructure/CI foundation, authentication and API keys, the credit ledger, OpenAI-compatible `/v1` inference, Stripe payments, background jobs, the admin API/console, observability, and deployment-as-code.
+The repository is a monorepo: a Next.js dashboard, a FastAPI gateway,
+an ARQ background worker, infrastructure as code, and the CI/CD that ships them.
 
-- **Billing:** `POST /billing/checkout` and `POST /webhooks/stripe`; the API verifies and records events, while **the worker grants credits** idempotently into the shared ledger. **$1 = 1 credit** (1 cent = 10,000 microcredits).
-- **Admin and abuse controls:** `/admin/*` (overview, user search/detail, suspend/reactivate, spend caps, credit adjustments, key revocation, audit log, global spend circuit breaker) with an audit row per mutation, plus an operator console at `/admin`.
-- **Observability:** Prometheus metrics on a token-protected `/metrics`, Sentry and OTLP tracing with PII scrubbing, alert rules, and a load-test script.
-- **Deployment:** Terraform for AWS (VPC, ECS Fargate, RDS with PITR, ElastiCache, ALB, ECR, Secrets Manager, CloudWatch alarms) and a tag-triggered deploy workflow. Neither has been applied to a live AWS account — that is the remaining release step.
-- **Local defaults are local-only:** LiteLLM is stateless with an empty `model_list` and one zero-priced `gateway-default` pricing row, so real inference calls return `502 upstream_error` with a full reservation refund until a provider is approved; blank Stripe variables disable billing (`503` on checkout, `400` on unsigned webhooks).
+Everything runs locally with Docker Compose. **Local defaults are local-only:**
+LiteLLM ships with an empty `model_list` and one zero-priced `gateway-default`
+pricing row, so real inference returns `502 upstream_error` with a full
+reservation refund until a provider is approved. Blank Stripe variables disable
+billing (`503` on checkout, `400` on unsigned webhooks).
 
-## What is here
+## Features
 
-| Path | Purpose |
-| --- | --- |
-| `apps/web` | Next.js 15 dashboard/public site (owned by the web workstream) |
-| `apps/api` | FastAPI public gateway and private orchestration API |
-| `apps/worker` | Private ARQ background worker |
-| `infra/litellm` | Stateless LiteLLM proxy configuration (empty `model_list` in local dev) |
-| `infra/terraform` | AWS deployment as code: VPC, ECS Fargate, RDS, ElastiCache, ALB, ECR, Secrets Manager, alarms |
-| `infra/monitoring` | Prometheus scrape config and alert rules (upstream errors, p95 latency, spend spikes, webhook failures, reconciliation drift) |
-| `scripts` | `load_test.py` (chat-path load checks) and `db_restore_drill.sh` (restore + wallet reconciliation drill) |
-| `docs` | Architecture, API, security, runbook, restore drill, and the Phase 7–9 plan |
-| `.github/workflows/ci.yml` | Lint/typecheck/test/build, Playwright journeys, secret scan, dependency audits, compose and Terraform validation |
-| `.github/workflows/deploy.yml` | Tag-triggered AWS deploy via GitHub OIDC: ECR push, migrations, ECS rollout, ALB smoke test |
+**Inference gateway**
 
-## Architecture summary
+- OpenAI-compatible `POST /v1/chat/completions` with streaming (SSE) and non-streaming responses
+- `GET /v1/models` limited to enabled `model_pricing` rows
+- OpenAI-style error envelope (`error.type`, `error.code`, `error.param`) and request IDs
+- Request-size and output-token caps, upstream timeouts, connection reuse
+- `Idempotency-Key` support so SDK retries are billed once (`X-Request-ID` as fallback)
+
+**Billing and credits**
+
+- Append-only ledger in microcredits; **$1 = 1 credit** (1 cent = 10,000 microcredits)
+- Reserve estimated cost before the upstream call, settle to actual usage, refund the difference
+- Full refund on upstream failure, partial charge for tokens already produced on client disconnect
+- Per-user monthly spend cap (settled spend **and** open holds), streamed-window caps on requests and concurrency
+- Stripe Checkout for credit packs; credits are granted only by the worker, idempotently per event
+- Stripe webhooks verified against the raw body, stored exactly once, retried safely
+
+**Accounts and security**
+
+- Email/password registration and login, HS256 JWT access tokens, Argon2id password hashing
+- API keys shown once, stored as peppered SHA-256 hashes, with scopes, 60-second auth cache and immediate purge on revoke/suspend/delete
+- GDPR `GET /account/export` and `DELETE /account`
+- Audit log for every admin and key mutation; structured logs with redaction
+
+**Operations**
+
+- Admin API (11 routes): overview, user search/detail, suspend/reactivate, spend caps, credit adjustments, key revocation, audit log, global spend circuit breaker
+- Operator console at `/admin` in the web app
+- Prometheus metrics on a bearer-token `/metrics`; Sentry and OTLP tracing with PII scrubbing
+- Background worker: reservation expiry, hourly usage rollups, daily reconciliation, low-credit alerts, optional Resend email
+- Prometheus alert rules, a load-test script, and a database restore drill
+
+**Delivery**
+
+- Terraform for AWS (VPC, ECS Fargate, RDS, ElastiCache, ALB, ECR, Secrets Manager, CloudWatch alarms)
+- Tag-triggered deployment over GitHub OIDC, with migrations, rolling ECS update and an ALB smoke test
+
+## Architecture
 
 ```text
 Browser / API clients
@@ -57,6 +86,113 @@ Hard boundaries:
 - All secrets come from environment variables or a secrets manager. `.env.example` is blank by design.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details and [docs/SECURITY.md](docs/SECURITY.md) for the threat model.
+
+## Request lifecycle: `POST /v1/chat/completions`
+
+1. **Size cap** — `Content-Length` and the buffered body must fit `MAX_REQUEST_BYTES` (`413 request_too_large`).
+2. **Schema and allowlist** — the payload must be valid chat shape and the model must be an enabled `model_pricing` row (`400`, `404 model_not_found`).
+3. **API key auth** — `Authorization: Bearer sk_live_…`; revoked, suspended, or scoped-out keys are rejected (`401`, `403 insufficient_scope`).
+4. **Abuse controls** — per-key request rate and in-flight concurrency, both Redis-backed and fail-open (`429 rate_limit_exceeded`), plus the platform-wide daily spend breaker (`503 global_spend_cap_reached`).
+5. **Reservation** — estimate prompt tokens + `max_tokens × price`, then, in one transaction with the user row locked, check available credits and the monthly cap and write a hold (`402 insufficient_credits`, `402 monthly_spend_cap_exceeded`).
+6. **Upstream call** — forward to LiteLLM with the model's timeout; stream chunks through to the client when `stream: true`.
+7. **Settle or refund** — settle the hold to the true cost on success; refund in full on upstream failure; on client disconnect, charge only tokens already produced.
+8. **Usage event** — one idempotent `usage_events` row per request with tokens, cost, latency, model, and status (`success`, `partial`, `error`).
+
+Reservations expire after `RESERVATION_TTL_SECONDS` (default 900) and are released by the worker if a request never settles.
+
+## Data model
+
+| Table | Purpose |
+| --- | --- |
+| `users` | Account, role (`user`/`admin`), status (`active`/`suspended`), password hash, Stripe customer id, monthly spend cap |
+| `api_keys` | Key metadata, peppered hash, prefix, scopes, `last_used_at`, revocation timestamp |
+| `credit_balances` | One wallet per user: total unspent balance and amount currently reserved |
+| `credit_ledger` | Append-only movements (grant, settle, refund, adjustment) with idempotency keys |
+| `credit_reservations` | Open/settled/released holds per request, with expiry |
+| `usage_events` | Per-request model, tokens, cost, latency, status, error code |
+| `usage_rollups` | Hourly per-user/per-model aggregates written by the worker |
+| `payments` | Stripe checkout sessions/events and the credits they grant |
+| `webhook_events` | Raw Stripe events, unique by `stripe_event_id`, with processing state |
+| `audit_logs` | Actor, action, target, IP, and redacted metadata for every mutation |
+| `model_pricing` | Allowed models, prices per token, enabled flag |
+
+`credit_balances.balance` always equals `sum(credit_ledger.amount_microcredits)`; the daily reconciliation job checks this and the other invariants without writing accounting data.
+
+## API surface
+
+Inference (API key):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `POST` | `/v1/chat/completions` | Streaming and non-streaming; honours `Idempotency-Key` |
+| `GET` | `/v1/models` | Enabled models only |
+
+Accounts (JWT unless noted):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `POST` | `/auth/register`, `/auth/login` | Public |
+| `GET` | `/auth/me` | Current profile |
+| `GET` | `/dashboard/credits` | Balance and reserved amount |
+| `GET` | `/dashboard/credits/ledger` | Cursor-paginated ledger |
+| `GET`/`POST` | `/dashboard/keys` | List metadata / create (plaintext returned once) |
+| `DELETE` | `/dashboard/keys/{key_id}` | Revoke immediately |
+| `POST` | `/billing/checkout` | Start a Stripe Checkout session for a pack |
+| `GET` | `/account/export` | GDPR export |
+| `DELETE` | `/account` | GDPR deletion (202) |
+
+Admin (JWT with `role = admin`):
+
+| Method | Path |
+| --- | --- |
+| `GET` | `/admin/overview`, `/admin/users`, `/admin/users/{id}`, `/admin/users/{id}/keys`, `/admin/audit-logs`, `/admin/circuit-breaker` |
+| `PATCH` | `/admin/users/{id}` (status), `/admin/users/{id}/spend-cap` |
+| `POST` | `/admin/users/{id}/credits`, `/admin/users/{id}/keys/{key_id}/revoke`, `/admin/circuit-breaker/reset` |
+
+Operations and integrations:
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/healthz`, `/readyz` | Liveness / database+Redis readiness |
+| `GET` | `/metrics` | Prometheus; bearer `METRICS_TOKEN`; 404 in production without a token |
+| `POST` | `/webhooks/stripe` | Raw-body signature verification, stored once, processed by the worker |
+
+Full request/response contracts, error codes, and headers are in [docs/API.md](docs/API.md).
+
+## Credit and payment accounting
+
+- Amounts are integers in **microcredits** (1 credit = 1,000,000; 1 cent = 10,000).
+- Packs are `pack_10` ($10 → 10 credits), `pack_50`, and `pack_100`; Stripe Price IDs come from `STRIPE_PRICE_*`.
+- Checkout always creates a pending `payments` row first, so a lost webhook can be reconciled by `stripe_event_id` or session id.
+- The webhook endpoint verifies the signature, inserts the event (`ON CONFLICT DO NOTHING`), and enqueues a job; only the worker grants credits, keyed by the payment and event so duplicate deliveries are no-ops.
+- Refunds, chargebacks, and subscription handling are not implemented; only one-off credit pack purchases.
+
+## Security
+
+- Argon2id password hashing; JWT pins algorithm, issuer, audience, and token type.
+- API keys are `sk_live_` + 43 base62 characters; only peppered SHA-256 hashes and an 8-character prefix are stored.
+- API-key auth is cached in Redis for 60 seconds; revocation, suspension, and account deletion purge the entry instead of waiting for expiry.
+- Every admin and key mutation writes an `audit_logs` row in the same transaction as the change.
+- Stripe signatures are verified over the raw body; the API never grants credits inline.
+- Logs, metrics, and the Sentry/OTLP exporters redact key material, tokens, and prompt content.
+- Prompt and completion text is never stored; `usage_events` keeps metadata only.
+
+Details: [docs/SECURITY.md](docs/SECURITY.md).
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `apps/web` | Next.js 15 dashboard, auth pages, operator console (`/admin`), docs page |
+| `apps/api` | FastAPI gateway: public `/v1` plus dashboard, billing, admin, account, health, metrics |
+| `apps/worker` | ARQ background worker (webhooks, expiry, rollups, reconciliation, alerts, email) |
+| `infra/litellm` | Stateless LiteLLM proxy configuration |
+| `infra/terraform` | AWS deployment as code: VPC, ECS Fargate, RDS, ElastiCache, ALB, ECR, Secrets Manager, alarms |
+| `infra/monitoring` | Prometheus scrape config and alert rules (upstream errors, p95 latency, spend spikes, webhook failures, reconciliation drift) |
+| `scripts` | `load_test.py` (chat-path load checks) and `db_restore_drill.sh` (restore + wallet reconciliation drill) |
+| `docs` | Architecture, API, security, runbook, restore drill, delivery plan |
+| `.github/workflows/ci.yml` | Lint/typecheck/test/build, Playwright journeys, secret scan, dependency audits, compose and Terraform validation |
+| `.github/workflows/deploy.yml` | Tag-triggered AWS deploy via GitHub OIDC: ECR push, migrations, ECS rollout, ALB smoke test |
 
 ## Prerequisites
 
@@ -90,7 +226,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details and [docs/SECURITY.
    In production, do not use a `.env` file: inject these values from the
    platform secrets manager.
 
-   Optional Phase 7–9 settings (all default to off): `GLOBAL_DAILY_SPEND_CAP_MICROCREDITS` (platform-wide daily breaker), `METRICS_TOKEN` (bearer token for `/metrics`; an empty token makes it return 404 in production), `SENTRY_DSN` / `SENTRY_TRACES_SAMPLE_RATE`, and `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME`.
+   Optional operations settings (all default to off): `GLOBAL_DAILY_SPEND_CAP_MICROCREDITS` (platform-wide daily breaker), `METRICS_TOKEN` (bearer token for `/metrics`; an empty token makes it return 404 in production), `SENTRY_DSN` / `SENTRY_TRACES_SAMPLE_RATE`, and `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME`.
 
 3. Start the stack:
 
@@ -144,14 +280,18 @@ make typecheck
 Per application:
 
 ```bash
-# API (includes Phase 2 auth/key unit tests)
+# API
 cd apps/api
-python -m pip install -e ".[dev]"
-python -m pytest
-ruff check .
+pytest
+ruff check app tests
+ruff format --check app tests
 mypy app
 
-# Web (includes login/signup/keys/admin UI tests)
+# Worker
+cd apps/worker
+pytest
+
+# Web (login/signup/keys/admin UI tests)
 cd apps/web
 npm ci
 npm test
@@ -160,15 +300,6 @@ npm run typecheck
 npm run build
 npx playwright install chromium   # once per machine
 npm run e2e                       # desktop + Pixel 5 projects; CI runs these on every push
-
-# Worker (installs the shared API package first, then the worker with dev extras;
-# worker_app imports CreditService from the API `app` package)
-cd apps/worker
-python -m pip install -e ../api
-python -m pip install -e ".[dev]"
-python -m pytest
-ruff check .
-mypy worker_app
 ```
 
 Integration tests (real PostgreSQL + Redis) live in `apps/api/tests/integration` and skip unless `TEST_DATABASE_URL` points at a disposable database — they drop and re-migrate the schema:
@@ -180,11 +311,7 @@ TEST_DATABASE_URL='postgresql+asyncpg://postgres@127.0.0.1:5432/gateway_test' \
   python -m pytest tests/integration
 ```
 
-The Phase 2 web UI stores the dashboard JWT in `sessionStorage` so the keys page can call FastAPI directly. This is an interim measure; production must move to HttpOnly cookies behind a BFF (see [docs/SECURITY.md](docs/SECURITY.md)).
-
-The web build reads `NEXT_PUBLIC_API_BASE_URL` at build time; it must be a public origin, never a credential. The local default is `http://localhost:8000`.
-
-`apps/web/.npmrc` pins installs to `https://registry.npmjs.org/`, and CI rejects any `http://` or non-canonical `"resolved"` URL in `package-lock.json` before running `npm ci`.
+The web UI stores the dashboard JWT in `sessionStorage` so the dashboard can call FastAPI directly. This is an interim measure; production must move to HttpOnly cookies behind a BFF (see [docs/SECURITY.md](docs/SECURITY.md)).
 
 ## Deployment
 
@@ -194,89 +321,31 @@ The stack deploys to AWS with Terraform plus the tag-triggered workflow:
 2. `terraform init && terraform plan && terraform apply` in `infra/terraform` provisions VPC, ECS, RDS, ElastiCache, ALB, ECR, Secrets Manager, and alarms.
 3. Push a `v*.*.*` tag; `.github/workflows/deploy.yml` builds and pushes images, runs migrations, rolls the ECS services, and smoke-tests the ALB.
 
-Nothing has been applied against a live account yet; [docs/RUNBOOK.md](docs/RUNBOOK.md#production-deployment-phase-9) holds the full procedure, rollback steps, and the restore drill.
+Nothing has been applied against a live account yet; [docs/RUNBOOK.md](docs/RUNBOOK.md) holds the full procedure, rollback steps, and the restore drill.
 
-## Implemented features
+## Operations
 
-Implemented in Phase 1:
+- **Metrics** — request count and latency by model/status, upstream errors, credits reserved/settled, rate-limit hits, queue depth, webhook failures.
+- **Alerts** — upstream error rate, p95 latency, spend spikes, webhook failures, reconciliation mismatch (`infra/monitoring/alerts.yml`).
+- **Reconciliation** — daily, read-only comparison of wallet vs. ledger, open holds vs. `reserved`, and payments vs. grants; drift is emitted as a gauge and a log line.
+- **Restore drill** — `scripts/db_restore_drill.sh` restores a snapshot into a scratch database and re-checks the wallet invariant.
+- **Load test** — `python scripts/load_test.py` exercises the chat path with a live key (see `--help`).
 
-- Local compose topology with the required network/port isolation, health checks, volumes, and AOF persistence
-- LiteLLM config skeleton with env-referenced credentials, timeouts, retries, and fallback placeholders
-- FastAPI health/readiness endpoints, request-ID propagation, redacted structured logging, OpenAI-style error envelope, security helpers, SQLAlchemy models, and an initial Alembic migration
-- Next.js app shell, dashboard layout, typed API client, and security headers
-- Private ARQ worker skeleton with no-op job stubs
-- CI for lint/typecheck/unit tests/build, gitleaks, pip-audit, npm audit, and docker compose validation
-- Terraform/monitoring skeleton (both are real as of Phases 8–9; see below) and Phase 1 documentation
+## Roadmap and known gaps
 
-Implemented in Phase 2:
-
-- Self-built email/password authentication in FastAPI: `POST /auth/register`, `POST /auth/login`, `GET /auth/me`
-- Argon2id password hashing; HS256 JWTs with `exp`/`iss`/`aud` claims and a configurable access-token TTL (`JWT_ACCESS_TOKEN_EXPIRE_MINUTES`)
-- API-key lifecycle: `sk_live_` + base62 encoding of 32 random bytes, SHA-256 + pepper hash, 8-character stored prefix (rendered `sk_live_XXXXXXXX`), scopes (`chat:completions`, `models:read`), Redis 60s lookup cache, and revoke-based cache invalidation
-- Dashboard endpoints `GET /dashboard/keys`, `POST /dashboard/keys`, `DELETE /dashboard/keys/{id}`
-- Next.js login/signup pages and a keys UI that store the Bearer JWT in `sessionStorage` as an **interim Phase 2 measure** (see `docs/SECURITY.md`)
-
-Implemented in Phase 3:
-
-- Credit ledger service: append-only `credit_ledger` plus materialised `credit_balances` and `credit_reservations`; `reserve`/`settle`/`refund`/`release_expired`/`grant_purchase` with row locking, idempotency, and integer microcredits
-- Owner-only dashboard credit reads: `GET /dashboard/credits`, `GET /dashboard/credits/ledger` (JWT `sub`)
-- Per-user UTC-month spend cap (`users.spend_cap_monthly_microcredits`) enforced on reserve; settled spend **and every open reservation** count against it, so concurrent in-flight requests cannot exceed the cap
-
-Implemented in Phase 4:
-
-- OpenAI-compatible `GET /v1/models` (scope `models:read`; lists enabled `model_pricing` rows, no credit reservation) and `POST /v1/chat/completions` (scope `chat:completions`; streaming and non-streaming) — API-key auth
-- Fixed pipeline: size cap → validation → rate limit → reserve → forward to LiteLLM → settle/refund → `usage_events`
-- Request size cap (`MAX_REQUEST_BYTES`), output-token cap (`MAX_OUTPUT_TOKENS`), and Redis-backed per-key rate limiting (`RATE_LIMIT_REQUESTS_PER_MINUTE` sliding window + `RATE_LIMIT_MAX_CONCURRENT` in-flight cap; fails open on Redis outage; `429` with `Retry-After`)
-- Reservation floor of 1 microcredit even for zero-priced models; full refund on `502 upstream_error` / `504 upstream_timeout`; partial charging on client disconnect
-- Stateless LiteLLM: no database, no virtual keys; FastAPI/PostgreSQL authoritative for auth/billing/spend caps
-- **Local-only defaults:** empty LiteLLM `model_list` and one zero-priced `gateway-default` placeholder; real inference returns `502 upstream_error` (fully refunded) until a provider is approved
-
-Implemented in Phase 5:
-
-- Stripe Checkout top-ups: `POST /billing/checkout` (JWT required) creates a session for `pack_10`/`pack_50`/`pack_100`, returning `201 {checkout_url, session_id, amount_cents, credits, microcredits}`; `503 stripe_not_configured` when Stripe is blank
-- `POST /webhooks/stripe` is unauthenticated but signature-verified against the **raw body**; returns `200 {"status":"queued"}`, `200 {"status":"already_processed"}` on replay, or `400 invalid_signature`; it grants nothing itself
-- The private worker's `process_webhook` grants credits idempotently (`stripe:<session_id>`), marks the payment `completed`, and sets `webhook_events.processed_at`; five deliveries → one grant
-- Stripe secrets and Price IDs are `api`-only; the worker reads the database and has no Stripe keys. All Stripe variables are blank by default; all tests are mocked
-- Credit math: **$1 = 1 credit**, 1 cent = 10,000 microcredits (see the flagged pack-table discrepancy in `docs/API.md`); optional Phase 6 receipt email uses Resend when configured
-
-Implemented in Phase 6:
-
-- Background worker jobs: expired-reservation release, hourly `usage_rollups`, daily read-only reconciliation (wallet vs. ledger, open holds vs. `reserved`, payments vs. grants), low-credit alerts (once per 24h per user), and optional Resend receipt email
-- Reconciliation reports drift as a Prometheus gauge and a structured log line; it never writes accounting data
-
-Implemented in Phases 7–8:
-
-- Admin API under `/admin` (11 routes): platform overview, user search/detail, suspend/reactivate, monthly spend caps, idempotent credit adjustments under row locks, API-key revocation with cache purge, audit-log query, and a global daily-spend circuit breaker with manual reset. Every mutation writes an audit row in the same transaction
-- Operator console at `/admin` in the web app, linked from the dashboard for admin accounts only
-- Abuse controls on `/v1/chat/completions`: per-key request rate and in-flight concurrency limits (Redis, fail-open), a platform-wide daily spend breaker, and `Idempotency-Key` support so SDK retries are billed once
-- Observability: request/latency/credit/rate-limit/queue/webhook metrics on a bearer-token `/metrics` (404 without `METRICS_TOKEN` in production), Sentry and OTLP tracing with PII scrubbing, and Prometheus alert rules in `infra/monitoring/alerts.yml`
-- GDPR: `GET /account/export` (profile, keys, wallet, ledger, payments, usage) and `DELETE /account`
-- Load test: `python scripts/load_test.py` against a live key (see `--help`)
-
-Implemented in Phase 9:
-
-- Terraform (`infra/terraform`): VPC with private subnets, ECS Fargate services, RDS Postgres with PITR, ElastiCache Redis with HA, ALB, ECR, Secrets Manager, and CloudWatch alarms; `terraform validate` and `fmt` are checked in CI
-- `deploy.yml` deploys on a `v*.*.*` tag using GitHub OIDC (no static AWS keys): immutable images, migration task, rolling ECS update, ALB smoke test
-- `scripts/db_restore_drill.sh` restores a snapshot into a scratch database and reconciles wallets against the ledger
-
-Not yet implemented:
-
-- `GET /dashboard/usage` and the usage dashboard page (`apps/web/app/dashboard/usage/page.tsx` is still a placeholder); the hourly `usage_rollups` table is written by the worker but not yet read by any endpoint
-- Real upstream providers/models and public aliases (pending product sign-off); local dev uses only the zero-priced `gateway-default` placeholder and an empty LiteLLM `model_list`, so real inference returns `502 upstream_error` with a full reservation refund
-- Applying the Terraform stack and running the deploy workflow against a live AWS account, plus TLS/ingress and alert routing to an on-call system
-- Durable audit-log export and SLOs
-- Migration from interim `sessionStorage` JWTs to HttpOnly cookie / BFF-based session handling
-- Password reset and account recovery flows
-
-See [docs/API.md](docs/API.md) for the implemented vs. planned API surface and [docs/SECURITY.md](docs/SECURITY.md) for the auth/key threat model.
+- `GET /dashboard/usage` and the usage page (`apps/web/app/dashboard/usage/page.tsx` is a placeholder); hourly `usage_rollups` are written but not yet read by any endpoint.
+- Real upstream providers and public model aliases pending sign-off; LiteLLM's `model_list` is empty in local dev.
+- Applying the Terraform stack and running the deploy workflow against a live AWS account, plus TLS/ingress and alert routing to an on-call system.
+- Refunds, chargebacks, subscription billing; durable audit-log export; SLOs.
+- Migration from `sessionStorage` JWTs to HttpOnly cookies/BFF; password reset and email verification.
 
 ## Assumptions and open questions
 
 Assumptions:
 
-- Local development uses Docker Compose; production will use managed Postgres/Redis and a secrets manager.
+- Local development uses Docker Compose; production uses managed Postgres/Redis and a secrets manager.
 - Python 3.12 and Node.js 22 are the supported runtimes.
-- The API uses async SQLAlchemy with `asyncpg`; `DATABASE_URL` should use the `postgresql+asyncpg://` driver.
+- The API uses async SQLAlchemy with `asyncpg`; `DATABASE_URL` must use the `postgresql+asyncpg://` driver.
 - Redis requires a password even on the private network. Keep `REDIS_URL` and `REDIS_PASSWORD` consistent.
 - CI uses npm and expects `apps/web/package-lock.json`; run `npm install` once if the lockfile is missing.
 - Public web/API host ports bind to loopback for safe local defaults. A reverse proxy will terminate TLS in deployment.
@@ -284,11 +353,17 @@ Assumptions:
 
 Open questions:
 
-- Which upstream model providers and public model aliases are approved for the first paid launch? (LiteLLM stays stateless either way; provider/model selection is pending product sign-off.)
-- Decided: LiteLLM is stateless — no LiteLLM database/virtual keys; FastAPI is authoritative for billing.
-- Pricing/credit-pack catalog and Stripe Price IDs are fixed for Phase 5 (`pack_10/50/100`; see the flagged microcredit discrepancy in `docs/API.md`); public pricing and launch currency still need product sign-off
+- Which upstream model providers and public model aliases are approved for the first paid launch?
+- Pricing/credit-pack catalog and Stripe Price IDs are fixed for the current packs (`pack_10/50/100`; see the flagged microcredit discrepancy in `docs/API.md`); public pricing and launch currency still need product sign-off.
 - Email provider choice and deliverability/domain setup are not fixed.
 - Observability backend is chosen (Prometheus metrics, Sentry, OTLP tracing) but retention, alert routing, and on-call ownership are not fixed.
 - Public rate-limit tiers, quota policy, and abuse controls need product sign-off.
 - Timing/design of the production session migration (HttpOnly cookies via a Next.js BFF) and of password reset/email verification flows.
-- The Next.js typed client targets `/healthz`, matching the FastAPI liveness endpoint.
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, trust boundaries, request and payment flows, data model
+- [docs/API.md](docs/API.md) — endpoints, headers, error codes, credit semantics
+- [docs/SECURITY.md](docs/SECURITY.md) — threat model, key handling, ledger integrity, webhook defence
+- [docs/RUNBOOK.md](docs/RUNBOOK.md) — deployment, incidents, rollback, restore drill
+- [docs/PHASES_7_9_PLAN.md](docs/PHASES_7_9_PLAN.md) — the admin/observability/deployment delivery plan
